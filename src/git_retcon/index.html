@@ -136,6 +136,7 @@ $("#batchBtn").onclick=async()=>{
           <div class="field"><label>To</label><input type="datetime-local" data-b="d.end"></div></div>
         <div class="two"><div class="field"><label>Work starts</label><input type="time" data-b="d.from" value="09:00"></div>
           <div class="field"><label>Work ends</label><input type="time" data-b="d.to" value="18:00"></div></div>
+        <div class="hint">Work ends before it starts, like 21:30 to 13:30? That's an overnight shift: it runs past midnight and counts as the day it starts on.</div>
         <div class="two"><div class="field"><label>Min. gap between commits</label>
           <div class="dt" style="grid-template-columns:1fr 96px"><input type="number" min="1" data-b="d.gap" value="20"><select data-b="d.unit"><option value="60">minutes</option><option value="3600">hours</option><option value="86400">days</option></select></div></div>
           <div class="field"><label>Offset</label><input data-b="d.tz" maxlength="6" spellcheck="false" autocomplete="off"></div></div>
@@ -359,6 +360,142 @@ $("#pane").addEventListener("click",async e=>{
     }catch(err){t.disabled=false;t.textContent="Save changes";$("#err").textContent=err.message}
   }
 });
+/* ---- themed date/time picker ----
+   The browser's own <input type="datetime-local|time"> stays in the page, hidden, and remains the source of
+   truth: value format, validation, events and everything that reads it (bval(), field()) are unchanged.
+   The picker is only a nicer way to set it: it writes el.value, fires input/change, and shows what el.value holds. */
+const PK_H12=new Intl.DateTimeFormat(undefined,{hour:"numeric"}).resolvedOptions().hour12;
+const PK_SVG=p=>`<svg class="pk-ic" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const PK_ICON={dt:PK_SVG('<rect x="2" y="3" width="12" height="11" rx="2"/><path d="M2 6.5h12M5.5 1.8v2.4M10.5 1.8v2.4"/>'),
+               tm:PK_SVG('<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.3 1.5"/>')};
+let pk=null;                                              // the open popover: {el,btn,box,st,view}
+const pkIsDT=el=>el.getAttribute("type")==="datetime-local";
+const pkSecs=el=>parseFloat(el.step)<60;                  // step="1" means seconds are part of the value
+const pkPad=n=>String(n).padStart(2,"0");
+function pkRead(el){                                      // el.value -> {set,y,m(0-11),d,h,mi,s}; sensible defaults when empty
+  const now=new Date(), dt=pkIsDT(el);
+  const m=(dt?/^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?/:/^(\d\d):(\d\d)(?::(\d\d))?/).exec(el.value);
+  const day=dt&&m?{y:+m[1],m:m[2]-1,d:+m[3]}:{y:now.getFullYear(),m:now.getMonth(),d:now.getDate()};
+  const t=m?m.slice(dt?4:1).map(Number):dt?[now.getHours(),now.getMinutes()]:[9,0];
+  return{set:!!m,...day,h:t[0],mi:t[1],s:t[2]||0};
+}
+function pkShow(el){                                      // short, numeric: it has to fit half the pane without clipping
+  const st=pkRead(el), d=new Date(st.y,st.m,st.d,st.h,st.mi,st.s);
+  const t={hour:"numeric",minute:"2-digit",...(pkSecs(el)?{second:"2-digit"}:{})};
+  return pkIsDT(el)?d.toLocaleString(undefined,{year:"numeric",month:"numeric",day:"numeric",...t}):d.toLocaleTimeString(undefined,t);
+}
+function pkCommit(){
+  const {el,st}=pk; st.set=true;
+  el.value=(pkIsDT(el)?`${st.y}-${pkPad(st.m+1)}-${pkPad(st.d)}T`:"")+`${pkPad(st.h)}:${pkPad(st.mi)}`+(pkSecs(el)?`:${pkPad(st.s)}`:"");
+  for(const t of ["input","change"])el.dispatchEvent(new Event(t,{bubbles:true}));
+}
+function pkCal(){
+  const {box,st,view}=pk, cal=box.querySelector(".pk-cal"); if(!cal)return;
+  const first=new Date(view.y,view.m,1), today=new Date();
+  const inView=st.y===view.y&&st.m===view.m, tab=inView?st.d:1;     // roving tabindex: one stop in the grid
+  let h=`<div class="pk-head"><button type="button" class="pk-nav" data-nav="-1" aria-label="Previous month">‹</button>
+    <span class="pk-title">${first.toLocaleString(undefined,{month:"long",year:"numeric"})}</span>
+    <button type="button" class="pk-nav" data-nav="1" aria-label="Next month">›</button></div><div class="pk-grid">`;
+  for(let i=0;i<7;i++)h+=`<span class="pk-wd">${new Date(2023,0,1+i).toLocaleString(undefined,{weekday:"narrow"})}</span>`;
+  for(let i=0;i<42;i++){
+    const d=new Date(view.y,view.m,1-first.getDay()+i), same=(a,b)=>a.getFullYear()===b.y&&a.getMonth()===b.m&&a.getDate()===b.d;
+    const cls=["pk-day",d.getMonth()!==view.m&&"out",same(d,{y:today.getFullYear(),m:today.getMonth(),d:today.getDate()})&&"today",st.set&&same(d,st)&&"on"];
+    h+=`<button type="button" class="${cls.filter(Boolean).join(" ")}" data-day="${d.getFullYear()}-${d.getMonth()}-${d.getDate()}" tabindex="${d.getMonth()===view.m&&d.getDate()===tab?0:-1}">${d.getDate()}</button>`;
+  }
+  cal.innerHTML=h+"</div>";
+}
+function pkMark(center){                                  // highlight the chosen hour/minute/second/AM-PM in the columns
+  const {box,st}=pk, vals={h:PK_H12?st.h%12||12:st.h,mi:st.mi,s:st.s,ap:st.h>=12?"PM":"AM"};
+  for(const [k,v] of Object.entries(vals)){
+    const col=box.querySelector(`[data-col="${k}"]`); if(!col)continue;
+    col.querySelectorAll(".pk-opt").forEach(b=>{b.classList.remove("on");b.tabIndex=-1});
+    const o=col.querySelector(`[data-${k}="${v}"]`); o.classList.add("on"); o.tabIndex=0;
+    if(center)col.scrollTop=o.offsetTop-(col.clientHeight-o.offsetHeight)/2;
+  }
+}
+function pkPlace(){                                       // under the field; flips above when there's no room; stays on screen
+  const r=pk.btn.getBoundingClientRect(), b=pk.box;
+  const w=b.offsetWidth, h=b.offsetHeight;
+  let y=r.bottom+6; if(y+h>innerHeight-8&&r.top-h-6>=8)y=r.top-h-6;
+  b.style.left=Math.max(8,Math.min(r.left,innerWidth-w-8))+"px";
+  b.style.top=Math.max(8,Math.min(y,innerHeight-h-8))+"px";
+}
+function pkClose(refocus){
+  if(!pk)return;
+  const {btn,box}=pk; pk=null; box.remove(); btn.setAttribute("aria-expanded","false");
+  document.removeEventListener("pointerdown",pkAway,true); document.removeEventListener("keydown",pkKey,true);
+  document.removeEventListener("focusin",pkAway,true); document.removeEventListener("scroll",pkScroll,true);
+  removeEventListener("resize",pkAway);
+  if(refocus===true)btn.focus();
+}
+const pkAway=e=>{if(pk&&!(e&&e.target instanceof Node&&(pk.box.contains(e.target)||pk.btn.contains(e.target))))pkClose()};
+const pkScroll=e=>{if(pk&&!pk.box.contains(e.target))pkClose()};
+const pkKey=e=>{if(e.key==="Escape"){e.stopPropagation();pkClose(true)}};      // Esc closes the picker, not the whole pane
+function pkOpen(el,btn){
+  if(pk&&pk.el===el)return pkClose(true);
+  pkClose();
+  const st=pkRead(el), box=document.createElement("div"), dt=pkIsDT(el);
+  const col=(k,vals,label)=>`<div class="pk-col ${k}" data-col="${k}" aria-label="${label}">${vals.map(([v,t])=>`<button type="button" class="pk-opt" data-${k}="${v}" tabindex="-1">${t}</button>`).join("")}</div>`;
+  const range=(a,b,f=pkPad)=>Array.from({length:b-a+1},(_,i)=>[a+i,f(a+i)]);
+  box.className="pk-pop"; box.setAttribute("role","dialog"); box.setAttribute("aria-label",btn.getAttribute("aria-label")||"Pick a time");
+  box.innerHTML=(dt?'<div class="pk-cal"></div>':"")+`<div class="pk-time${dt?" sep":""}">`
+    +col("h",PK_H12?range(1,12,String):range(0,23),"Hour")+col("mi",range(0,59),"Minute")+(pkSecs(el)?col("s",range(0,59),"Second"):"")
+    +(PK_H12?col("ap",[["AM","AM"],["PM","PM"]],"AM or PM"):"")+`</div><div class="pk-foot">${dt?'<button type="button" class="link" data-now>Now</button>':"<span></span>"}<button type="button" class="link" data-done>Done</button></div>`;
+  pk={el,btn,box,st,view:{y:st.y,m:st.m}};
+  box.addEventListener("click",e=>{
+    const t=e.target.closest("button"); if(!t)return;
+    const {st,view}=pk, d=t.dataset;
+    if(d.nav){const n=new Date(view.y,view.m+ +d.nav,1);view.y=n.getFullYear();view.m=n.getMonth();return pkCal()}
+    if(d.done!==undefined)return pkClose(true);
+    if(d.day){const [y,m,dd]=d.day.split("-").map(Number);Object.assign(st,{y,m,d:dd});Object.assign(view,{y,m});pkCommit();pkCal();return}
+    if(d.now!==undefined){
+      const n=new Date(), p={y:n.getFullYear(),m:n.getMonth(),d:n.getDate(),h:n.getHours(),mi:n.getMinutes(),s:0};
+      Object.assign(st,p); Object.assign(view,{y:p.y,m:p.m}); pkCommit(); pkCal(); return pkMark(true);
+    }
+    if(d.h!==undefined)st.h=PK_H12?+d.h%12+(st.h>=12?12:0):+d.h;
+    else if(d.mi!==undefined)st.mi=+d.mi;
+    else if(d.s!==undefined)st.s=+d.s;
+    else if(d.ap)st.h=st.h%12+(d.ap==="PM"?12:0);
+    else return;
+    pkCommit(); pkMark(false);
+  });
+  box.addEventListener("keydown",e=>{                     // arrows walk the calendar by day/week, and each time column by one
+    const t=e.target, step={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[e.key]; if(!step)return;
+    if(t.dataset.day){
+      e.preventDefault();
+      const [y,m,d]=t.dataset.day.split("-").map(Number), n=new Date(y,m,d+step);
+      Object.assign(pk.st,{y:n.getFullYear(),m:n.getMonth(),d:n.getDate()}); Object.assign(pk.view,{y:n.getFullYear(),m:n.getMonth()});
+      pkCommit(); pkCal(); box.querySelector(`[data-day="${n.getFullYear()}-${n.getMonth()}-${n.getDate()}"]`).focus();
+    }else if(t.classList.contains("pk-opt")&&Math.abs(step)===7){
+      e.preventDefault(); const n=step<0?t.previousElementSibling:t.nextElementSibling; if(n){n.click();box.querySelector(`[data-col="${t.parentNode.dataset.col}"] .on`).focus()}
+    }
+  });
+  document.body.appendChild(box);
+  pkCal(); pkMark(true); pkPlace(); btn.setAttribute("aria-expanded","true");
+  document.addEventListener("pointerdown",pkAway,true); document.addEventListener("keydown",pkKey,true);
+  document.addEventListener("focusin",pkAway,true); document.addEventListener("scroll",pkScroll,true); addEventListener("resize",pkAway);
+  (box.querySelector(".pk-day[tabindex='0']")||box.querySelector(".pk-opt.on")).focus();
+}
+function pkEnhance(el){
+  if(el.closest(".pk"))return;
+  const wrap=document.createElement("div"), btn=document.createElement("button"), txt=document.createElement("span"), icon=document.createElement("template"), dt=pkIsDT(el);
+  wrap.className="pk"; el.parentNode.insertBefore(wrap,el); wrap.append(el,btn);
+  el.classList.add("pk-native"); el.tabIndex=-1; el.setAttribute("aria-hidden","true");
+  btn.type="button"; btn.className="pk-btn"; btn.setAttribute("aria-haspopup","dialog"); btn.setAttribute("aria-expanded","false");
+  btn.setAttribute("aria-label",wrap.parentNode.querySelector("label")?.textContent||(dt?"Date and time":"Time"));
+  txt.className="pk-txt"; icon.innerHTML=dt?PK_ICON.dt:PK_ICON.tm; btn.append(txt,icon.content);   // icon: our own static SVG
+  const refresh=()=>{txt.textContent=el.value?pkShow(el):dt?"Pick date & time":"Pick a time"; txt.classList.toggle("empty",!el.value)};
+  const native=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value");
+  Object.defineProperty(el,"value",{configurable:true,get(){return native.get.call(this)},   // code that sets .value (initDates, panes) keeps the label in step
+    set(v){native.set.call(this,v);refresh()}});
+  btn.addEventListener("click",e=>{e.stopPropagation();pkOpen(el,btn)});
+  refresh();
+}
+const pkScan=()=>{                                         // panes are rebuilt with innerHTML, so enhance whatever shows up
+  document.querySelectorAll('#pane input[type="datetime-local"],#pane input[type="time"]').forEach(pkEnhance);
+  if(pk&&!pk.el.isConnected)pkClose();
+};
+new MutationObserver(pkScan).observe($("#pane"),{childList:true,subtree:true}); pkScan();
 document.addEventListener("keydown",e=>{
   if(e.key==="Escape"&&selected)closePane();
   if((e.metaKey||e.ctrlKey)&&e.key==="Enter"&&selected)$("#save")?.click();

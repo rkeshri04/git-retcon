@@ -218,6 +218,56 @@ def test_not_enough_working_time_is_a_clear_error():
         spread(end="2024-03-04T12:00", gap=7200)
 
 
+def local_times(stamps):
+    return [datetime.datetime.utcfromtimestamp(t) for t in stamps]
+
+
+def test_overnight_working_hours_run_past_midnight():
+    stamps, _ = spread(**{"from": "21:30", "to": "01:30", "weekdays": False,
+                          "start": "2024-03-04T00:00", "end": "2024-03-06T23:59"})
+    for d in local_times(stamps):
+        mins = d.hour * 60 + d.minute
+        assert mins >= 21 * 60 + 30 or mins <= 90                     # evening part or the small hours
+    assert any(d.hour < 2 for d in local_times(stamps)) and any(d.hour >= 21 for d in local_times(stamps))
+    assert all(b - a >= 3600 for a, b in zip(stamps, stamps[1:]))
+
+
+def test_overnight_window_started_the_day_before_the_range_still_counts():
+    # the range opens at 00:30; the 22:00 -> 02:00 window that began on Mar 3 covers 00:30-02:00
+    stamps, _ = spread(**{"from": "22:00", "to": "02:00", "weekdays": False, "gap": 600,
+                          "start": "2024-03-04T00:30", "end": "2024-03-04T12:00"})
+    assert all(datetime.datetime(2024, 3, 4, 0, 30) <= d <= datetime.datetime(2024, 3, 4, 2, 0) for d in local_times(stamps))
+
+
+def test_overnight_window_belongs_to_the_day_it_starts_on_for_weekdays_only():
+    # Fri 22:00 -> Sat 02:00 is allowed (starts Friday); Sat 22:00 -> Sun 02:00 is not
+    stamps, _ = spread(**{"from": "22:00", "to": "02:00", "weekdays": True, "gap": 600,
+                          "start": "2024-03-08T12:00", "end": "2024-03-10T23:59"})
+    for d in local_times(stamps):
+        assert datetime.datetime(2024, 3, 8, 22, 0) <= d <= datetime.datetime(2024, 3, 9, 2, 0)
+
+
+def test_working_hours_that_start_and_end_together_are_rejected():
+    with pytest.raises(ValueError, match="different times"):
+        spread(**{"from": "09:00", "to": "09:00"})
+
+
+def test_not_enough_time_error_says_how_much_there_is_and_where():
+    # a 21:35-23:30 window inside 12/15 21:30 -> 12/16 13:50 only has 1h 55m, all on Dec 15
+    with pytest.raises(ValueError) as e:
+        spread(**{"from": "21:35", "to": "23:30", "weekdays": False, "gap": 3600,
+                  "start": "2026-12-15T21:30", "end": "2026-12-16T13:50"})
+    msg = str(e.value)
+    assert "only 1h 55m of working hours fall inside the range (Dec 15 only)" in msg
+    assert "allow weekends" not in msg                                 # weekends are already allowed
+
+
+def test_not_enough_time_error_when_no_working_hours_fall_in_range():
+    with pytest.raises(ValueError, match="no working hours fall inside the range") as e:
+        spread(start="2024-03-04T19:00", end="2024-03-04T23:00")
+    assert "allow weekends" in str(e.value)
+
+
 def test_date_spread_end_to_end(server, repo):
     spec = batch_spec(dates={"start": "2024-03-04T00:00", "end": "2024-03-10T23:59", "tz": "+0000", "from": "09:00",
                              "to": "18:00", "gap": 3600, "weekdays": True, "seed": 3, "committer": False})

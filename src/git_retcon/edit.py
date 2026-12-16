@@ -102,8 +102,9 @@ def parse_dt(v, label):
 
 def make_schedule(n, d):
     """n increasing timestamps inside [start, end], only in working hours, >= gap apart.
-    Random points are drawn in 'working time' (nights/weekends squeezed out), then spread
-    by the gap, so the minimum spacing always holds. Same seed -> same result."""
+    Working hours may run past midnight (end before start, e.g. 21:30 -> 13:30): such a window
+    belongs to the day it starts on. Random points are drawn in 'working time' (nights/weekends
+    squeezed out), then spread by the gap, so the minimum spacing always holds. Same seed -> same result."""
     tz, off = parse_tz(d.get("tz"), "Dates")
     start, end = parse_dt(d.get("start"), "Start"), parse_dt(d.get("end"), "End")
     try:
@@ -113,25 +114,36 @@ def make_schedule(n, d):
         raise ValueError("Working hours: pick a start and end time")
     if end <= start:
         raise ValueError("End must be after start")
-    if he <= hs:
-        raise ValueError("Working hours must end after they start")
+    if he == hs:
+        raise ValueError("Working hours must start and end at different times")
     gap = max(1, int(d.get("gap") or 60))
+    overnight = he < hs
     epoch0 = datetime(1970, 1, 1)
     ts = lambda x: int((x - epoch0).total_seconds())
-    wins, day = [], start.date()
+    wins, days = [], []
+    # An overnight window that began the day before the range starts can still reach into it.
+    day = start.date() - timedelta(days=1 if overnight else 0)
     while day <= end.date():
-        if not (d.get("weekdays") and day.weekday() >= 5):
-            a, b = max(datetime.combine(day, hs), start), min(datetime.combine(day, he), end)
+        if not (d.get("weekdays") and day.weekday() >= 5):     # weekday of the day the window starts
+            wa = datetime.combine(day, hs)
+            wb = datetime.combine(day + timedelta(days=1 if overnight else 0), he)
+            a, b = max(wa, start), min(wb, end)
             if b > a:
                 wins.append((ts(a), ts(b)))
+                days.append(day)
         day += timedelta(days=1)
     total = sum(b - a for a, b in wins)
     free = total - (n - 1) * gap
     if free < 0:
         need = (n - 1) * gap
-        raise ValueError(f"Not enough working time: {n} commits {gap // 60} min apart need about "
-                         f"{need // 3600}h {need % 3600 // 60}m, but the range only has {total // 3600}h {total % 3600 // 60}m. "
-                         "Widen the range, shorten the gap, or allow weekends.")
+        hm = lambda sec: f"{sec // 3600}h {sec % 3600 // 60}m"
+        if not wins:
+            have = "no working hours fall inside the range"
+        else:
+            span = f"{days[0]:%b} {days[0].day} only" if len(days) == 1 else f"across {len(days)} days"
+            have = f"only {hm(total)} of working hours fall inside the range ({span})"
+        fixes = "Widen the range, widen the working hours, shorten the gap" + (", or allow weekends." if d.get("weekdays") else ".")
+        raise ValueError(f"Not enough working time: {n} commits {gap // 60} min apart need about {hm(need)}, but {have}. {fixes}")
     rng = random.Random(d.get("seed"))
     xs = sorted(rng.randint(0, free) for _ in range(n))
     out, k, base = [], 0, 0

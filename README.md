@@ -56,7 +56,7 @@ Click **Batch edit**, pick the commits you want (or choose the whole branch), an
 
 - **Change the author and/or committer.** Leave a field empty to keep it as it is. Use **Only where the person is** to change just one person's commits, for example your old email.
 - **Remove lines from messages.** Type some text and every message line containing it is removed. Wrap it in `/slashes/` to use a regular expression. There are one-click presets for Claude's `Co-Authored-By` and `Claude-Session` lines.
-- **Spread commit dates.** Choose a start and end date, your working hours and a minimum gap between commits, then press **Randomize & preview**. Commits get increasing, random-looking times (random seconds too) that stay inside working hours, skip weekends if you like, and are never closer together than the gap.
+- **Spread commit dates.** Pick a start and end date (a themed date and time picker, no fiddly browser popup), your working hours and a minimum gap between commits, then press **Randomize & preview**. Commits get increasing, random-looking times (random seconds too) that stay inside working hours (which can run past midnight, e.g. 21:30 to 13:30), skip weekends if you like, and are never closer together than the gap.
 
 Always press **Preview** first. It tells you how many commits will change and shows what happens to each one. **Apply** only turns on after a preview.
 
