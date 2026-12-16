@@ -192,11 +192,11 @@ def test_non_utf8_message_round_trips(tmp_path):
 
 # ---- date spread --------------------------------------------------------------------
 def spread(**over):
-    from git_retcon import cli
+    from git_retcon import edit as edit_module
     d = {"start": "2024-03-04T00:00", "end": "2024-03-10T23:59", "tz": "+0000", "from": "09:00", "to": "18:00",
          "gap": 3600, "weekdays": True, "seed": 7}
     d.update(over)
-    return cli.make_schedule(6, d)
+    return edit_module.make_schedule(6, d)
 
 
 def test_dates_stay_in_working_hours_apart_and_increasing():

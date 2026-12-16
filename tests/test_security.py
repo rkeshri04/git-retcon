@@ -10,13 +10,19 @@ import pytest
 
 from conftest import GIT_ENV, edit_body, git
 
-SRC_CLI = os.path.join(os.path.dirname(__file__), "..", "src", "git_retcon", "cli.py")
+PKG = os.path.join(os.path.dirname(__file__), "..", "src", "git_retcon")
+
+
+def package_source():
+    """Every .py file of the package as one text, so a banned call can't hide in a new module."""
+    names = sorted(n for n in os.listdir(PKG) if n.endswith(".py"))
+    return "\n".join(open(os.path.join(PKG, n), encoding="utf-8").read() for n in names)
 
 
 # ---- 1. loopback only -------------------------------------------------------
 def test_bind_address_is_loopback_in_source():
-    src = open(SRC_CLI, encoding="utf-8").read()
-    assert 'LocalServer(("127.0.0.1"' in src
+    assert 'LocalServer(("127.0.0.1"' in open(os.path.join(PKG, "server.py"), encoding="utf-8").read()
+    src = package_source()
     assert "0.0.0.0" not in src and 'ThreadingHTTPServer(("",' not in src
 
 
@@ -92,15 +98,15 @@ def test_sha_with_suffix_is_rejected(server):
 
 def test_push_command_is_shell_quoted(repo, tmp_path):
     import shlex
-    from git_retcon import cli
+    from git_retcon import repo as repo_module
     bare = tmp_path / "bare.git"
     subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
     git(repo, "remote", "add", "origin", str(bare))
     branch = "feat;touch${IFS}PWNED;$(id)"
     git(repo, "checkout", "-q", "-b", branch)
     git(repo, "push", "-q", "-u", "origin", branch)
-    cli.REPO = str(repo)
-    _, cmd = cli.upstream_info()
+    repo_module.REPO = str(repo)
+    _, cmd = repo_module.upstream_info()
     parts = shlex.split(cmd)
     assert parts == ["git", "push", "--force-with-lease", "origin", branch]   # one argument, no shell syntax
     assert not (repo / "PWNED").exists()
@@ -114,7 +120,7 @@ def test_push_command_is_shell_quoted(repo, tmp_path):
 
 
 def test_commit_message_never_reaches_a_command_line():
-    src = open(SRC_CLI, encoding="utf-8").read()
+    src = package_source()
     assert "shell=True" not in src and "os.system" not in src and "os.popen" not in src
 
 
@@ -130,7 +136,7 @@ def _strip_esc(expr):
 
 
 def test_page_escapes_every_git_value():
-    html = open(os.path.join(os.path.dirname(SRC_CLI), "index.html"), encoding="utf-8").read()
+    html = open(os.path.join(PKG, "index.html"), encoding="utf-8").read()
     script = html[html.index("<script>"):]
     bad = []
     for expr in re.findall(r"\$\{((?:[^{}]|\{[^{}]*\})*)\}", script):
@@ -143,7 +149,7 @@ def test_page_escapes_every_git_value():
 
 
 def test_page_has_no_dangerous_apis():
-    html = open(os.path.join(os.path.dirname(SRC_CLI), "index.html"), encoding="utf-8").read()
+    html = open(os.path.join(PKG, "index.html"), encoding="utf-8").read()
     for word in ("eval(", "document.write", "new Function", "insertAdjacentHTML"):
         assert word not in html
 
