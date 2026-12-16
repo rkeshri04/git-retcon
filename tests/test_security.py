@@ -40,14 +40,14 @@ def test_token_is_long_and_random(server):
     assert len(server.token) >= 43               # 32 bytes, url-safe base64
 
 
-@pytest.mark.parametrize("path", ["/api/info", "/api/people", "/api/commits"])
+@pytest.mark.parametrize("path", ["/api/info", "/api/people", "/api/commits", "/api/files"])
 def test_api_get_needs_token(server, path):
     assert server.request("GET", path, token=None)[0] == 403
     assert server.request("GET", path, token="wrong")[0] == 403
     assert server.request("GET", path)[0] == 200
 
 
-@pytest.mark.parametrize("path", ["/api/edit", "/api/batch"])
+@pytest.mark.parametrize("path", ["/api/edit", "/api/batch", "/api/purge", "/api/finish"])
 def test_api_post_needs_token(server, path):
     assert server.request("POST", path, {}, token=None)[0] == 403
     assert server.request("POST", path, {}, token="wrong")[0] == 403
@@ -55,9 +55,9 @@ def test_api_post_needs_token(server, path):
 
 def test_get_never_changes_the_repo(server, repo):
     before = git(repo, "for-each-ref") + git(repo, "rev-parse", "HEAD")
-    for p in ("/", "/style.css", "/api/info", "/api/people", "/api/commits?skip=0&limit=3"):
+    for p in ("/", "/style.css", "/api/info", "/api/people", "/api/commits?skip=0&limit=3", "/api/files?q=a"):
         server.request("GET", p)
-    for p in ("/api/edit", "/api/batch"):          # a GET on a write route must not write
+    for p in ("/api/edit", "/api/batch", "/api/purge", "/api/finish"):          # a GET on a write route must not write
         assert server.request("GET", p)[0] == 404
     assert git(repo, "for-each-ref") + git(repo, "rev-parse", "HEAD") == before
 
@@ -118,7 +118,7 @@ def test_commit_message_never_reaches_a_command_line():
 
 
 # ---- 5. XSS: static guard for the page ------------------------------------------
-RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy|backup|matched)\b|\bsubj\b")
+RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy|backup|matched|path|error|gitignore|untrack_cmd)\b|\bsubj\b")
 
 
 def _strip_esc(expr):
@@ -250,3 +250,81 @@ def test_purge_is_post_only_and_token_protected(pserver, prepo):
     assert pserver.request("POST", "/api/purge", purge_spec("config/secrets.env"), token="wrong")[0] == 403
     assert pserver.request("POST", "/api/purge", purge_spec("config/secrets.env"), host="evil.com")[0] == 403
     assert git(prepo, "for-each-ref") + git(prepo, "rev-parse", "HEAD") == before
+
+
+# ---- 8. purge phase 2: history search, untrack, finish ---------------------------------------
+def _files(server, q):
+    return server.api("GET", "/api/files?q=" + q)
+
+
+def test_files_is_get_only_and_token_protected(pserver):
+    assert pserver.request("GET", "/api/files", token=None)[0] == 403
+    assert pserver.request("GET", "/api/files", token="wrong")[0] == 403
+    assert pserver.request("GET", "/api/files", host="evil.com")[0] == 403
+    assert pserver.request("POST", "/api/files", {})[0] == 404
+
+
+def test_files_result_is_capped(pserver, prepo):
+    for i in range(230):
+        (prepo / ("f%03d.txt" % i)).write_text("x\n")
+    git(prepo, "add", "-A")
+    git(prepo, "commit", "-q", "-m", "many")
+    status, r = _files(pserver, "")
+    assert status == 200 and len(r["files"]) == 200 and r["total"] >= 230
+
+
+def test_files_search_text_is_length_capped(pserver):
+    assert _files(pserver, "a" * 200)[0] == 200
+    status, r = _files(pserver, "a" * 201)
+    assert status == 400 and "too long" in r["error"]
+
+
+@pytest.mark.parametrize("q", ["--output=pwned.txt", "--all", ":(top)", "%00", "%0a--help", "../..", "*"])
+def test_files_search_text_never_reaches_git(pserver, prepo, tmp_path, q):
+    status, r = _files(pserver, q)
+    assert status == 200 and r["files"] == []                       # just a filter that matches nothing
+    assert not (prepo / "pwned.txt").exists() and not os.path.exists("pwned.txt")
+
+
+def test_finish_demands_the_typed_phrase(pserver, prepo):
+    status, r = pserver.api("POST", "/api/purge", {"paths": ["config/secrets.env"], "empty": "keep", "dry": False})
+    assert status == 200
+    before = git(prepo, "for-each-ref", "refs/git-retcon")
+    for bad in ({}, {"confirm": "finish"}, {"confirm": "finish  purge"}, {"confirm": True}, {"dry": True}):
+        status, r = pserver.api("POST", "/api/finish", bad)
+        assert status == 400 and "confirm" in r["error"]
+    assert git(prepo, "for-each-ref", "refs/git-retcon") == before
+
+
+def test_finish_only_deletes_backup_refs(pserver, prepo):
+    pserver.api("POST", "/api/purge", {"paths": ["config/secrets.env"], "empty": "keep", "dry": False})
+    head = git(prepo, "rev-parse", "HEAD")
+    git(prepo, "update-ref", "refs/git-retcon/keep-me", head)       # not a backup
+    git(prepo, "branch", "feature")
+    git(prepo, "tag", "v1")
+    assert pserver.api("POST", "/api/finish", {"confirm": "finish purge"})[0] == 200
+    refs = git(prepo, "for-each-ref", "--format=%(refname)").splitlines()
+    assert "refs/git-retcon/keep-me" in refs and "refs/heads/feature" in refs and "refs/tags/v1" in refs
+    assert not [r for r in refs if "backup-" in r]
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, ["x"], None])
+def test_untrack_must_be_a_real_boolean(pserver, prepo, bad):
+    index = git(prepo, "ls-files", "-s")
+    head = git(prepo, "rev-parse", "HEAD")
+    status, r = pserver.api("POST", "/api/purge", {"paths": ["config/secrets.env"], "empty": "keep", "dry": False, "untrack": bad})
+    assert status == 400 and "Untrack" in r["error"]
+    assert git(prepo, "rev-parse", "HEAD") == head and git(prepo, "ls-files", "-s") == index
+
+
+def test_untrack_never_reads_paths_from_the_client(pserver, prepo):
+    """It removes what the purge matched, found with git ls-files; a pattern or path that merely
+    looks like git pathspec magic must not widen it."""
+    (prepo / "keep.txt").write_text("k\n")
+    (prepo / ":(top)evil").write_text("e\n")
+    git(prepo, "--literal-pathspecs", "add", "-A")
+    git(prepo, "commit", "-q", "-m", "extra")
+    status, r = pserver.api("POST", "/api/purge", {"paths": [":(top)evil"], "empty": "keep", "dry": False, "untrack": True})
+    assert status == 200 and r["untrack"] == {"done": True, "count": 1}
+    left = git(prepo, "ls-files").splitlines()
+    assert "keep.txt" in left and "config/secrets.env" in left and ":(top)evil" not in left

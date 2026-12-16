@@ -468,6 +468,30 @@ class PurgeTargets:
     def descend(self, path):
         return bool(self.globs) or path in self.prefixes
 
+    def covers(self, path):
+        """True if a file at `path` (as listed by `git ls-files`) is one the purge removes."""
+        parts = path.split("/")
+        for i in range(1, len(parts) + 1):
+            here = "/".join(parts[:i])
+            if here in self.files or (i < len(parts) and here in self.dirs):
+                return True
+        return any(fnmatch.fnmatchcase(parts[-1], g) for g in self.globs)
+
+    def gitignore_lines(self):
+        """The .gitignore lines that keep the purged paths from being added again."""
+        out = []
+        for it in self.items:
+            if any(ch in it for ch in "*?["):
+                line = ("\\" + it) if it[0] in "#!" else it
+            else:
+                line = "/" + it
+            if line not in out:
+                out.append(line)
+        return out
+
+    def untrack_cmd(self):
+        return "git rm -r --cached --ignore-unmatch -- " + " ".join(shlex.quote(x) for x in self.pathspecs())
+
     def pathspecs(self):
         """Pathspecs for `git rev-list`, with magic spelled out so the text is never interpreted."""
         return [":(literal)" + x for x in sorted(self.files | self.dirs)] + [":(glob)**/" + g for g in self.globs]
@@ -536,6 +560,9 @@ def purge(spec, dry):
     empty = spec.get("empty", "keep")
     if empty not in ("keep", "drop"):
         raise ValueError("Empty commits: choose keep or drop")
+    untrack = spec.get("untrack", False)
+    if not isinstance(untrack, bool):
+        raise ValueError("Untrack must be true or false")
     purger = Purger(targets, dry)
     if purger.strip(gits("rev-parse", "HEAD^{tree}"))[0] is None:
         raise ValueError("That would remove every file from the latest commit. Narrow the list.")
@@ -552,8 +579,93 @@ def purge(spec, dry):
         raise ValueError("Nothing to do: none of those paths exist in this branch's history.")
     found = sorted(purger.found)
     res.update(matched=found[:50], matched_total=len(found),
-               other_refs=other_refs_with(targets, gits("symbolic-ref", "-q", "HEAD", check=False))[:50])
+               other_refs=other_refs_with(targets, gits("symbolic-ref", "-q", "HEAD", check=False))[:50],
+               gitignore=targets.gitignore_lines(), untrack_cmd=targets.untrack_cmd())
+    if untrack and not dry:
+        res["untrack"] = untrack_paths(targets)
     return res
+
+
+def untrack_paths(targets):
+    """Opt-in, after the history was rewritten: drop the purged paths from the index so git stops
+    showing them as staged new files. The files on disk are never touched, and no commit is made.
+    Needs the index lock, so it can fail (another git command running); that is reported, not raised,
+    because the rewrite has already happened."""
+    try:
+        listed = git("-c", "core.fsmonitor=false", "ls-files", "-z").split(b"\0")
+        paths = [p for p in (x.decode("utf-8", "surrogateescape") for x in listed if x) if targets.covers(p)]
+        if paths:
+            data = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths)
+            git("-c", "core.fsmonitor=false", "update-index", "--force-remove", "-z", "--stdin", input=data)
+    except ValueError as e:
+        return {"done": False, "count": 0, "error": str(e)}
+    return {"done": True, "count": len(paths)}
+
+
+BACKUP_PREFIX = "refs/git-retcon/backup-"
+FINISH_PHRASE = "finish purge"
+
+
+def list_backups():
+    refs = gits("for-each-ref", "--format=%(refname)", "refs/git-retcon/").splitlines()
+    return [r for r in refs if r.startswith(BACKUP_PREFIX)]
+
+
+def finish_purge(spec):
+    """Make a purge permanent: delete every backup ref, expire all reflogs, prune unreachable objects.
+    Irreversible, so the caller must send the typed phrase. Objects still reachable from anything else
+    (other branches, tags, stashes, remote-tracking refs, the index) are kept; `staged` reports how many
+    index entries differ from HEAD, because those keep their content alive."""
+    if str(spec.get("confirm") or "").strip() != FINISH_PHRASE:
+        raise ValueError(f'Type "{FINISH_PHRASE}" to confirm. This cannot be undone.')
+    busy = in_progress()
+    if busy:
+        raise ValueError(f"A {busy} is in progress in this repo. Finish or abort it first.")
+    backups = list_backups()
+    staged = len([x for x in git("-c", "core.fsmonitor=false", "--no-optional-locks", "diff", "--cached", "--name-only", "-z", check=False).split(b"\0") if x])
+    if backups:
+        git("update-ref", "--stdin", input="".join(f"delete {r}\n" for r in backups).encode())   # all or none
+    git("reflog", "expire", "--expire=now", "--all")
+    git("gc", "--prune=now", "-q")
+    return {"deleted": len(backups), "staged": staged}
+
+
+MAX_FILES = 200
+
+
+def history_files(query):
+    """Paths that ever existed on the current branch, for the purge pane's search: each with the number
+    of commits that changed it and the largest size it ever had. Read-only. The text only filters the
+    result in Python; it never reaches git."""
+    q = str(query or "").strip().lower()
+    if len(q) > 200:
+        raise ValueError("Search text is too long")
+    out = git("-c", "log.showRoot=true", "log", "-z", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+              "--format=%x01", "HEAD", "--").decode("utf-8", "surrogateescape")
+    seen = {}                                     # path -> [commits that touched it, blob ids it had]
+    for chunk in out.split("\x01")[1:]:
+        toks, i = chunk.split("\0"), 0
+        while i + 1 < len(toks):
+            meta = toks[i].lstrip("\n")
+            if not meta.startswith(":"):
+                i += 1
+                continue
+            src_mode, dst_mode, _, blob, status = meta[1:].split(" ")[:5]
+            path, i = toks[i + 1], i + 2
+            if "160000" in (src_mode, dst_mode) or (q and q not in path.lower()):
+                continue                          # submodules have no size; the rest doesn't match
+            entry = seen.setdefault(path, [0, set()])
+            entry[0] += 1
+            if status != "D":
+                entry[1].add(blob)
+    blobs = sorted(set().union(*(e[1] for e in seen.values())))
+    sizes = {}
+    if blobs:
+        lines = git("cat-file", "--batch-check=%(objectsize)", input=("\n".join(blobs) + "\n").encode()).decode().splitlines()
+        sizes = {b: int(n) for b, n in zip(blobs, lines) if n.isdigit()}
+    rows = [{"path": p, "commits": e[0], "size": max((sizes.get(b, 0) for b in e[1]), default=0)} for p, e in seen.items()]
+    rows.sort(key=lambda r: (-r["size"], r["path"]))
+    return {"files": rows[:MAX_FILES], "total": len(rows)}
 
 
 def people():
@@ -574,7 +686,7 @@ def repo_info():
     ident = {"name": gits("config", "user.name", check=False), "email": gits("config", "user.email", check=False)}
     return {"root": root, "name": os.path.basename(root), "branch": branch,
             "total": int(gits("rev-list", "--count", "HEAD")), "identity": ident,
-            "busy": in_progress(), "dirty": is_dirty()}
+            "busy": in_progress(), "dirty": is_dirty(), "backups": len(list_backups())}
 
 
 # --------------------------------------------------------------------- server
@@ -628,6 +740,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(200, repo_info())
             if u.path == "/api/people":
                 return self.json(200, {"people": people()})
+            if u.path == "/api/files":
+                return self.json(200, history_files(parse_qs(u.query).get("q", [""])[0]))
             if u.path == "/api/commits":
                 q = parse_qs(u.query)
                 skip = max(0, int(q.get("skip", ["0"])[0]))
@@ -645,13 +759,15 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 <= n <= 1_000_000:
                 return self.json(413, {"error": "request too large"})
             body = json.loads(self.rfile.read(n) or b"{}")
-            if self.path not in ("/api/edit", "/api/batch", "/api/purge"):
+            if self.path not in ("/api/edit", "/api/batch", "/api/purge", "/api/finish"):
                 return self.json(404, {"error": "not found"})
             with LOCK:
                 if self.path == "/api/batch":
                     return self.json(200, batch(body, bool(body.get("dry"))))
                 if self.path == "/api/purge":
                     return self.json(200, purge(body, bool(body.get("dry"))))
+                if self.path == "/api/finish":
+                    return self.json(200, finish_purge(body))
                 return self.json(200, rewrite(body["sha"], body))
         except Exception as e:
             self.json(400, {"error": str(e)})

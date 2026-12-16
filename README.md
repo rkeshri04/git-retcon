@@ -74,7 +74,13 @@ Commits that only added those files end up empty. Choose to **keep** them or **d
 
 ![Purging files with a preview](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/purge-dark.png)
 
-What a purge does not do: other branches and tags are not rewritten, the backup (see below) still holds the old files, renamed files are not followed, and your working copy is left alone. Anyone who already cloned the repo keeps the old history, and a leaked secret must be rotated, not just removed.
+**Find what to purge.** The **Search history** box lists every file the branch ever held, largest first, with how many commits changed it. Type to filter and click a result to add it to the list.
+
+**Stop tracking it locally.** Tick **Also untrack in my working copy** and, after the rewrite, the purged paths are removed from git's index. Your files stay on disk. It is off by default and is skipped with a message if another git command is using the index. Nothing is written to `.gitignore`; the result shows the exact lines to add and the `git rm --cached` command in case you want to run it yourself.
+
+**Finish purge.** A purge keeps the old history in a backup so you can undo it. When you are sure, **Finish purge** (type `finish purge` to confirm) deletes all git-retcon backups, expires the reflogs and runs `git gc --prune=now`. After that, undo is gone. Objects still reachable from other branches, tags, stashes, remote-tracking branches or your staged changes are kept, so untrack first.
+
+What a purge does not do: other branches and tags are not rewritten, renamed files are not followed, and the file contents in your working copy are left alone. Anyone who already cloned the repo keeps the old history, you need to force-push, and a leaked secret must be rotated, not just removed.
 
 ## After you save
 
@@ -100,7 +106,7 @@ If you only edited commits that were never pushed, a normal `git push` works.
 - Editing never touches file contents: only the commit's message, people and dates change. **Purge files** is the one feature that changes what commits contain, and it removes only the paths you list.
 - Merge commits and branching history are kept.
 - GPG signatures on rewritten commits are dropped, because they would no longer be valid.
-- Only the branch you have checked out is rewritten. Other branches and tags that point at old commits are not moved. Purge tells you which of them still hold the files.
+- Only the branch you have checked out is rewritten. Other branches and tags that point at old commits are not moved. Purge tells you which of them still hold the files. Backups stay until you use **Finish purge**.
 - Rewriting shared history affects everyone who has it. Tell your team first.
 
 ## Good to know

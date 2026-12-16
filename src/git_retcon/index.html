@@ -180,21 +180,44 @@ $("#purgeBtn").onclick=()=>{
     <div class="field"><label>Paths to remove</label>
       <textarea data-p="paths" style="min-height:110px" spellcheck="false" placeholder="One per line"></textarea>
       <div class="hint"><code>config/secrets.env</code> a file or folder at that exact path<br><code>build/</code> a folder (trailing slash)<br><code>*.pem</code> any file with that name, anywhere</div></div>
+    <div class="field"><label>Search history</label>
+      <input id="hq" data-nopreview placeholder="Find a file that was ever committed" autocomplete="off" spellcheck="false">
+      <div id="hres"></div>
+      <div class="hint">Every path this branch ever held, largest first. Click one to add it above.</div></div>
     <fieldset><legend>Commits left empty</legend><div class="fs-body">
       <label class="radio"><input type="radio" name="empty" value="keep" checked> <span>Keep them</span></label>
       <label class="radio"><input type="radio" name="empty" value="drop"> <span>Drop them</span></label>
       <div class="hint">A commit that only added the purged files ends up empty. Dropping removes those commits; commits that were already empty, merges and the first commit are never dropped.</div></div></fieldset>
-    <p class="note">Other branches and tags are not rewritten, and the backup ref keeps the old history, so the files still exist in your repo until you remove the backup. Renamed files are not followed. Your working copy is not touched.</p>
+    <label class="radio"><input type="checkbox" id="puntrack" data-nopreview> <span>Also untrack in my working copy</span></label>
+    <div class="hint" style="margin-top:-2px">Afterwards, removes the purged paths from git's index so they don't show up as new staged files. The files stay on disk. Skipped, with a message, if another git command holds the index.</div>
+    <p class="note">Other branches and tags are not rewritten, and the backup ref keeps the old history, so the files still exist in your repo until you use Finish purge below. Renamed files are not followed.</p>
     <div id="bout"></div>
     <div class="actions"><button class="btn" id="pprev">Preview</button><button class="btn primary" id="papply" disabled>Apply</button></div>
-    <div class="err" id="err"></div>`;
-  $("aside").scrollTop=0;
+    <div class="err" id="err"></div>
+    <fieldset><legend>Finish purge</legend><div class="fs-body">
+      <div class="hint" style="margin-top:0">Makes it permanent. Deletes all ${plural(info.backups,"backup")} under <code>refs/git-retcon/</code>, expires every reflog and runs <code>git gc --prune=now</code>. <b>After this you can no longer undo.</b> Anything still reachable from another branch, tag, stash, remote-tracking branch or your staged changes is kept, so tick untrack above first.</div>
+      <div class="field" style="margin-top:14px"><label>Type “finish purge” to confirm</label><input id="fconfirm" data-nopreview autocomplete="off" spellcheck="false"></div>
+      <div class="actions" style="margin-top:0"><button class="btn danger" id="fbtn" disabled>Delete backups &amp; old data</button></div>
+      <div class="err" id="ferr"></div></div></fieldset>`;
+  $("aside").scrollTop=0; searchHistory("");
 };
 const purgeSpec=dry=>({dry,paths:document.querySelector('[data-p="paths"]').value.split("\n").map(x=>x.trim()).filter(Boolean),
-  empty:document.querySelector("[name=empty]:checked").value});
+  empty:document.querySelector("[name=empty]:checked").value,untrack:$("#puntrack").checked});
 const shortRef=x=>x.replace(/^refs\/(heads|tags)\//,"");
 const escList=a=>a.map(x=>esc(x)).join(", ");
 const plural=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+const size=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(1)+" KB":(n/1048576).toFixed(1)+" MB";
+let hseq=0, htimer;
+async function searchHistory(q){
+  const mine=++hseq; if(!$("#hres"))return;
+  try{
+    const r=await api("/api/files?q="+encodeURIComponent(q));
+    if(mine!==hseq||!$("#hres"))return;
+    $("#hres").innerHTML=r.files.length
+      ?`<div class="hits">${r.files.map(f=>`<button class="hit" data-path="${esc(f.path)}"><span>${esc(f.path)}</span><em>${size(f.size)} · ${plural(f.commits,"commit")}</em></button>`).join("")}</div>${r.total>r.files.length?`<div class="hint">Showing ${r.files.length} of ${r.total}. Type to narrow it down.</div>`:""}`
+      :`<div class="hint">No file in this branch's history matches.</div>`;
+  }catch(err){if(mine===hseq&&$("#hres"))$("#hres").textContent=err.message}
+}
 function purgePreview(r){
   const refs=r.other_refs||[], more=r.matched_total-r.matched.length;
   return `<div class="prev"><div class="top">${plural(r.changed,"commit")} will change${r.dropped?` · ${plural(r.dropped,"commit")} dropped`:""}</div>
@@ -205,17 +228,31 @@ function purgePreview(r){
     ${refs.length?`<div class="notice warn"><p>Still holds these files after the purge, because only this branch is rewritten: <b>${escList(refs.map(shortRef))}</b></p></div>`:""}`;
 }
 function showPurgeNotice(r){
-  const refs=r.other_refs||[];
+  const refs=r.other_refs||[], u=r.untrack, copy=safe=>`<div class="cmd"><code style="white-space:pre">${safe}</code><button class="btn" data-copy-cmd="${safe}">Copy</button></div>`;
   $("#notice").innerHTML=`<div class="notice warn"><button class="x" data-dismiss>✕</button><h3>Purged ${plural(r.matched_total,"path")} from ${plural(r.changed,"commit")}${r.dropped?`, dropped ${r.dropped}`:""}</h3>
-    <p>To undo: <span style="font-family:var(--mono)">git reset --hard ${esc(r.backup)}</span>. The backup still holds the old files.</p>
-    ${r.pushed?`<p style="margin-top:8px">GitHub still has the old commits. Force-push, and rotate anything secret that was in them:</p>
+    <p>To undo: <span style="font-family:var(--mono)">git reset --hard ${esc(r.backup)}</span>. The backup still holds the old files until you use Finish purge.</p>
+    ${u&&u.done?`<p style="margin-top:8px">Untracked ${plural(u.count,"path")} in your index. The files are still on disk.</p>`:""}
+    ${u&&!u.done?`<p style="margin-top:8px">The history was rewritten, but the index was not updated: ${esc(u.error)}</p>`:""}
+    ${u&&u.done?"":`<p style="margin-top:8px">To stop git tracking your copies (they stay on disk):</p>${copy(esc(r.untrack_cmd))}`}
+    <p style="margin-top:8px">To keep them from being added again, put this in <span style="font-family:var(--mono)">.gitignore</span> (not changed for you):</p>${copy(esc(r.gitignore.join("\n")))}
+    ${r.pushed?`<p style="margin-top:8px">GitHub still has the old commits. Force-push:</p>
      <div class="cmd"><code>${esc(r.push_cmd)}</code><button class="btn" data-copy-cmd="${esc(r.push_cmd)}">Copy</button></div>`:""}
-    ${refs.length?`<p style="margin-top:8px">Not rewritten, still contain the files: ${escList(refs.map(shortRef))}</p>`:""}</div>`;
+    ${refs.length?`<p style="margin-top:8px">Not rewritten, still contain the files: ${escList(refs.map(shortRef))}</p>`:""}
+    <p style="margin-top:8px">A purge does not reach other copies. Anyone who already cloned keeps the old history, and a secret that leaked must be rotated, not just removed. When you're sure, open Purge files and use Finish purge to delete the backup and the old data for good.</p></div>`;
+}
+function showFinishNotice(r){
+  $("#notice").innerHTML=`<div class="notice"><button class="x" data-dismiss>✕</button><h3>Purge finished</h3>
+    <p>Deleted ${plural(r.deleted,"backup")}, expired the reflogs and pruned unreachable objects. Undo is no longer possible.</p>
+    ${r.staged?`<p style="margin-top:8px">${plural(r.staged,"staged path")} in your index still keep their content in the repo. Untrack them to remove it.</p>`:""}</div>`;
 }
 const field=k=>document.querySelector(`[data-k="${k}"]`);
-$("#pane").addEventListener("input",()=>{if(batchMode||purgeMode)resetPrev()});
+$("#pane").addEventListener("input",e=>{
+  if(purgeMode&&e.target.id==="hq"){clearTimeout(htimer);htimer=setTimeout(()=>searchHistory(e.target.value),250);return}
+  if(purgeMode&&e.target.id==="fconfirm"){$("#fbtn").disabled=e.target.value.trim()!=="finish purge";return}
+  if(batchMode||purgeMode)resetPrev();
+});
 $("#pane").addEventListener("change",e=>{
-  if(purgeMode)return resetPrev();
+  if(purgeMode)return e.target.closest("[data-nopreview]")?undefined:resetPrev();
   if(!batchMode)return;
   if(e.target.id==="dOn")$("#dBody").hidden=!e.target.checked;
   resetPrev();
@@ -224,6 +261,19 @@ $("#pane").addEventListener("click",async e=>{
   const t=e.target.closest("button"); if(!t)return;
   if(purgeMode){
     if(t.id==="close")return closePane();
+    if(t.classList.contains("hit")){
+      const ta=document.querySelector('[data-p="paths"]'), have=ta.value.split("\n").map(x=>x.trim());
+      if(!have.includes(t.dataset.path))ta.value=(ta.value&&!ta.value.endsWith("\n")?ta.value+"\n":ta.value)+t.dataset.path+"\n";
+      return resetPrev();
+    }
+    if(t.id==="fbtn"){
+      $("#ferr").textContent=""; t.disabled=true;
+      try{
+        const r=await api("/api/finish",{confirm:$("#fconfirm").value});
+        info=await api("/api/info"); showFinishNotice(r); toast("Purge finished"); closePane();
+      }catch(err){$("#ferr").textContent=err.message; t.disabled=false}
+      return;
+    }
     if(t.id==="pprev"||t.id==="papply"){
       const dry=t.id==="pprev"; $("#err").textContent=""; t.disabled=true;
       try{

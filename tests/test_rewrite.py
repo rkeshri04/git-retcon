@@ -494,3 +494,188 @@ def test_purge_preserves_non_utf8_paths_and_other_entries(tmp_path):
 def test_purge_leaves_other_edits_working(server, repo):
     status, r = server.api("POST", "/api/batch", batch_spec(author={"name": "Fixed", "email": "f@x.com"}, dry=True))
     assert status == 200 and r["changed"] == 5 and "dropped" not in r
+
+
+# ---- purge, phase 2: find files, untrack, finish ----------------------------------------
+def files(server, q=""):
+    status, r = server.api("GET", "/api/files?q=" + q)
+    assert status == 200
+    return r
+
+
+def indexed(repo):
+    return git(repo, "ls-files").splitlines()
+
+
+def blobs_of(repo, path):
+    """Every version of `path` that any commit on the branch holds."""
+    out = set()
+    for sha in shas(repo):
+        try:
+            out.add(git(repo, "rev-parse", sha + ":" + path))
+        except RuntimeError:
+            pass
+    return out
+
+
+def exists(repo, obj):
+    try:
+        git(repo, "cat-file", "-e", obj)
+        return True
+    except RuntimeError:
+        return False
+
+
+def test_files_lists_every_path_that_ever_existed_with_size_and_commit_count(pserver, prepo):
+    commit_files(prepo, {"big.bin": "x" * 5000}, "big")
+    commit_files(prepo, {"big.bin": None}, "remove big")           # deleted, but still in history
+    r = files(pserver)
+    by = {f["path"]: f for f in r["files"]}
+    assert set(by) == {"README.md", SECRET, "src/app.py", "build/out.bin", "big.bin"} and r["total"] == 5
+    assert by["big.bin"] == {"path": "big.bin", "commits": 2, "size": 5000}
+    assert by[SECRET]["commits"] == 2 and by[SECRET]["size"] == len("KEY=1\n")
+    assert r["files"][0]["path"] == "big.bin"                       # largest first
+
+
+def test_files_search_filters_case_insensitively_in_python(pserver, prepo):
+    assert [f["path"] for f in files(pserver, "SECRETS")["files"]] == [SECRET]
+    assert [f["path"] for f in files(pserver, "src/")["files"]] == ["src/app.py"]
+    assert files(pserver, "no-such-thing") == {"files": [], "total": 0}
+
+
+def test_files_only_covers_the_checked_out_branch(pserver, prepo):
+    git(prepo, "checkout", "-q", "-b", "side")
+    commit_files(prepo, {"only-on-side.txt": "x\n"}, "side")
+    git(prepo, "checkout", "-q", "main")
+    assert "only-on-side.txt" not in [f["path"] for f in files(pserver)["files"]]
+
+
+def test_untrack_removes_paths_from_the_index_and_keeps_the_files(pserver, prepo):
+    assert SECRET in indexed(prepo)
+    status, r = purge(pserver, SECRET, "*.bin", untrack=True)
+    assert status == 200 and r["untrack"] == {"done": True, "count": 2}
+    assert SECRET not in indexed(prepo) and "build/out.bin" not in indexed(prepo)
+    assert (prepo / SECRET).read_text() == "KEY=2\n" and (prepo / "build" / "out.bin").exists()
+    assert "src/app.py" in indexed(prepo) and "README.md" in indexed(prepo)
+    status_lines = git(prepo, "status", "--porcelain", "-uall").splitlines()
+    assert "?? " + SECRET in status_lines and not [l for l in status_lines if l.startswith("A")]
+    assert git(prepo, "diff", "--cached", "--name-only") == ""      # index now matches the new HEAD
+
+
+def test_untrack_matches_the_same_things_the_purge_does(pserver, prepo):
+    commit_files(prepo, {"secrets.env": "top\n", "deep/er/key.pem": "k\n", "deep/other.txt": "o\n"}, "more")
+    status, r = purge(pserver, "secrets.env", "*.pem", "build/", untrack=True)
+    assert status == 200 and r["untrack"]["done"]
+    left = indexed(prepo)
+    assert "secrets.env" not in left and "deep/er/key.pem" not in left and "build/out.bin" not in left
+    assert SECRET in left and "deep/other.txt" in left              # a lookalike elsewhere stays
+
+
+def test_untrack_is_opt_in_and_never_in_a_preview(pserver, prepo):
+    index_before = git(prepo, "ls-files", "-s")
+    status, r = purge(pserver, SECRET, untrack=True, dry=True)
+    assert status == 200 and "untrack" not in r and git(prepo, "ls-files", "-s") == index_before
+    status, r = purge(pserver, SECRET)
+    assert status == 200 and "untrack" not in r
+    assert SECRET in indexed(prepo)                                 # untouched unless ticked
+
+
+def test_untrack_failure_does_not_undo_the_purge_and_is_reported(pserver, prepo):
+    (prepo / ".git" / "index.lock").write_text("")                  # another git command "is running"
+    status, r = purge(pserver, SECRET, untrack=True)
+    assert status == 200 and r["untrack"]["done"] is False and "index.lock" in r["untrack"]["error"]
+    assert git(prepo, "log", "--format=%H", "--", SECRET) == ""     # history was still rewritten
+    assert (prepo / SECRET).exists()
+    (prepo / ".git" / "index.lock").unlink()
+    assert SECRET in indexed(prepo)
+
+
+def test_result_carries_the_gitignore_lines_and_a_command_that_works(pserver, prepo):
+    import shlex
+    import subprocess
+    status, r = purge(pserver, SECRET, "build/", "*.pem", "#hash*", "!bang*")
+    assert status == 200
+    assert r["gitignore"] == ["/" + SECRET, "/build/", "*.pem", "\\#hash*", "\\!bang*"]
+    cmd = shlex.split(r["untrack_cmd"])
+    assert cmd[:6] == ["git", "rm", "-r", "--cached", "--ignore-unmatch", "--"]
+    subprocess.run(["git", "-C", str(prepo)] + cmd[1:], check=True, capture_output=True)
+    assert SECRET not in indexed(prepo) and "build/out.bin" not in indexed(prepo)
+    assert (prepo / SECRET).exists()                                # the command keeps the file too
+    assert git(prepo, "diff", "--cached", "--name-only") == ""
+
+
+def test_untrack_command_quotes_awkward_names(pserver, prepo):
+    import shlex
+    name = "x;touch pwned $(id) 'q'.txt"
+    commit_files(prepo, {name: "boom\n"}, "awkward")
+    status, r = purge(pserver, name, dry=True)
+    assert status == 200
+    assert shlex.split(r["untrack_cmd"])[-1] == ":(literal)" + name
+
+
+def test_finish_requires_the_phrase_and_leaves_everything_otherwise(pserver, prepo):
+    status, r = purge(pserver, SECRET)
+    for bad in ({}, {"confirm": ""}, {"confirm": "yes"}, {"confirm": "FINISH PURGE"}, {"confirm": None}, {"confirm": ["finish purge"]}):
+        status, e = pserver.api("POST", "/api/finish", bad)
+        assert status == 400 and "confirm" in e["error"]
+    assert git(prepo, "for-each-ref", "refs/git-retcon").count("backup-") == 1
+    assert exists(prepo, r["backup"])
+
+
+def test_finish_deletes_backups_and_the_old_data_but_keeps_live_history(pserver, prepo):
+    old = blobs_of(prepo, SECRET)
+    assert len(old) == 2
+    purge(pserver, SECRET, untrack=True)
+    assert all(exists(prepo, b) for b in old)                       # still there: backup + reflog hold them
+    live = shas(prepo)
+    status, r = pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert status == 200 and r["deleted"] == 1 and r["staged"] == 0
+    assert git(prepo, "for-each-ref", "refs/git-retcon") == ""
+    assert not any(exists(prepo, b) for b in old)                   # really gone
+    assert shas(prepo) == live and git(prepo, "fsck", "--no-dangling") == ""
+    assert git(prepo, "show", "HEAD:src/app.py") == "print(2)"      # live content untouched
+
+
+def test_finish_cannot_remove_what_the_index_still_holds(pserver, prepo):
+    """Without untracking, the staged copy keeps the newest version alive. `staged` says so."""
+    old = blobs_of(prepo, SECRET)
+    purge(pserver, SECRET)
+    status, r = pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert status == 200 and r["staged"] == 1
+    alive = [b for b in old if exists(prepo, b)]
+    assert alive == [git(prepo, "rev-parse", ":" + SECRET)]
+
+
+def test_finish_keeps_objects_other_branches_still_use(pserver, prepo):
+    git(prepo, "branch", "feature", "HEAD")                         # not rewritten, still holds the secret
+    old = blobs_of(prepo, SECRET)
+    purge(pserver, SECRET, untrack=True)
+    pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert all(exists(prepo, b) for b in old)
+
+
+def test_finish_works_on_packed_objects_and_removes_every_backup(pserver, prepo):
+    old = blobs_of(prepo, SECRET)
+    git(prepo, "gc", "-q")                                          # everything is in a pack now
+    purge(pserver, SECRET, untrack=True)
+    purge(pserver, "build/")                                        # a second backup
+    assert git(prepo, "for-each-ref", "refs/git-retcon").count("backup-") == 2
+    status, r = pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert status == 200 and r["deleted"] == 2
+    assert not any(exists(prepo, b) for b in old)
+
+
+def test_finish_is_blocked_while_a_git_operation_is_in_progress(pserver, prepo):
+    purge(pserver, SECRET)
+    (prepo / ".git" / "MERGE_HEAD").write_text(git(prepo, "rev-parse", "HEAD") + "\n")
+    status, r = pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert status == 400 and "merge" in r["error"]
+    assert git(prepo, "for-each-ref", "refs/git-retcon").count("backup-") == 1
+
+
+def test_info_reports_how_many_backups_exist(pserver, prepo):
+    assert pserver.api("GET", "/api/info")[1]["backups"] == 0
+    purge(pserver, SECRET)
+    assert pserver.api("GET", "/api/info")[1]["backups"] == 1
+    pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert pserver.api("GET", "/api/info")[1]["backups"] == 0

@@ -38,6 +38,12 @@ select{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:8p
 .prev .it{padding:8px 14px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:12px}
 .prev .it span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .prev .it em{font-style:normal;color:var(--mute);font-size:12px;text-align:right;max-width:55%}
+.hits{margin-top:8px;border:1px solid var(--line);border-radius:10px;max-height:210px;overflow:auto;font-size:13px}
+.hit{all:unset;box-sizing:border-box;display:flex;justify-content:space-between;gap:12px;width:100%;padding:7px 12px;cursor:pointer}
+.hit+.hit{border-top:1px solid var(--line)}
+.hit:hover,.hit:focus-visible{background:var(--hover)}
+.hit span{font:12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.hit em{font-style:normal;color:var(--mute);font-size:12px;white-space:nowrap}
 .count{color:var(--mute);font-size:13px;white-space:nowrap}
 ol{list-style:none;margin:0;padding:8px 0 0;position:relative}
 li{position:relative}
@@ -88,6 +94,8 @@ legend{padding:0 10px 0 0;font-weight:650;font-size:14px;float:left;margin-right
 .btn:hover{border-color:var(--mute)}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .btn.primary:hover{filter:brightness(1.07)}
+.btn.danger{border-color:var(--err);color:var(--err)}
+.btn.danger:hover{background:color-mix(in srgb,var(--err) 10%,var(--bg))}
 .btn:disabled{opacity:.5;cursor:default}
 .err{color:var(--err);font-size:13px;margin-top:12px;white-space:pre-wrap}
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:var(--ink);color:var(--bg);padding:11px 18px;border-radius:10px;
