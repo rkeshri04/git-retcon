@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>git-retcon</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app">
+  <div class="main"><div class="wrap">
+    <header>
+      <div><h1 id="repo">&nbsp;</h1>
+        <div class="sub"><span class="branch" id="branch"></span><span id="root"></span></div></div>
+      <div class="hr"><div class="count" id="count"></div><button class="btn" id="batchBtn">Batch edit</button></div>
+    </header>
+    <div id="notice"></div>
+    <ol id="list"></ol>
+    <div id="foot"></div>
+  </div></div>
+  <aside><div class="pane" id="pane"></div></aside>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const TOKEN="__TOKEN__", PAGE=10;
+const $=s=>document.querySelector(s);
+const api=async(path,body)=>{
+  const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-Token":TOKEN,...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined});
+  const j=await r.json(); if(!r.ok) throw new Error(j.error||"Request failed"); return j;
+};
+let commits=[], info=null, selected=null, hasMore=true, batchMode=false, picked=new Set(), peopleList=null;
+
+const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const instant=w=>Date.parse(w.date+w.tz.slice(0,3)+":"+w.tz.slice(3));
+function ago(w){
+  const s=(Date.now()-instant(w))/1000, u=[["year",31536000],["month",2592000],["week",604800],["day",86400],["hour",3600],["minute",60]];
+  for(const [n,v] of u) if(s>=v){const k=Math.floor(s/v);return k+" "+n+(k>1?"s":"")+" ago"}
+  return "just now";
+}
+function fmt(w){
+  return new Date(w.date+"Z").toLocaleString(undefined,{timeZone:"UTC",year:"numeric",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})+" "+w.tz;
+}
+function toast(t){const e=$("#toast");e.textContent=t;e.classList.add("show");clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove("show"),3200)}
+
+function render(){
+  $("#list").innerHTML=commits.map(c=>{
+    const subj=c.message.split("\n")[0];
+    const same=c.author.name===c.committer.name&&c.author.email===c.committer.email;
+    return `<li class="${c.sha===selected?"sel":""} ${picked.has(c.sha)?"pick":""}"><button class="row" data-sha="${esc(c.sha)}">
+      ${batchMode?`<input type="checkbox" class="chk" ${picked.has(c.sha)?"checked":""}>`:`<span class="dot"></span>`}
+      <span style="min-width:0"><div class="subject">${esc(subj)}</div>
+      <div class="meta"><b>${esc(c.author.name)}</b>${same?"":" · committed by <b>"+esc(c.committer.name)+"</b>"} · ${ago(c.author)}</div></span>
+      <span class="sha">${esc(c.sha.slice(0,7))}</span></button></li>`}).join("");
+  const left=info.total-commits.length;
+  $("#foot").innerHTML=hasMore&&left>0?`<button class="more" id="more">Show ${Math.min(PAGE,left)} more</button>`:`<div class="end">That's the first commit.</div>`;
+  $("#count").textContent=`${commits.length} of ${info.total} commits`;
+}
+async function load(skip,limit){
+  const r=await api(`/api/commits?skip=${skip}&limit=${limit}`);
+  hasMore=r.commits.length===limit; return r.commits;
+}
+$("#list").addEventListener("click",e=>{const b=e.target.closest(".row");if(!b)return;
+  if(batchMode){picked.has(b.dataset.sha)?picked.delete(b.dataset.sha):picked.add(b.dataset.sha);render();updScope()}
+  else openPane(b.dataset.sha)});
+$("#foot").addEventListener("click",async e=>{
+  if(!e.target.closest("#more"))return;
+  const more=await load(commits.length,PAGE); commits=commits.concat(more); render();
+});
+
+function whoFields(k,w){
+  return `<div class="two"><div class="field"><label>Name</label><input data-k="${k}.name" value="${esc(w.name)}"></div>
+    <div class="field"><label>Email</label><input data-k="${k}.email" value="${esc(w.email)}"></div></div>
+    <div class="field dt"><div><label>Date &amp; time</label><input type="datetime-local" step="1" data-k="${k}.date" value="${esc(w.date)}"></div>
+    <div><label>Offset</label><input data-k="${k}.tz" value="${esc(w.tz)}" maxlength="6" spellcheck="false"></div></div>`;
+}
+function openPane(sha){
+  batchMode=false; picked.clear(); selected=sha; const c=commits.find(x=>x.sha===sha); if(!c)return;
+  $("#app").classList.add("open"); render();
+  const me=info.identity;
+  $("#pane").innerHTML=`
+    <h2>Edit commit <button class="x" id="close" title="Close">✕</button></h2>
+    <div class="full">${esc(c.sha)}</div>
+    <div class="field"><label>Message</label><textarea data-k="message" spellcheck="true">${esc(c.message)}</textarea></div>
+    <fieldset><legend>Author</legend><span class="links">${me.name?`<button class="link" data-use="author">Use my identity</button>`:""}</span>
+      <div class="fs-body">${whoFields("author",c.author)}</div></fieldset>
+    <fieldset><legend>Committer</legend><span class="links"><button class="link" data-copy="1">Same as author</button>${me.name?`<button class="link" data-use="committer">Use my identity</button>`:""}</span>
+      <div class="fs-body">${whoFields("committer",c.committer)}</div></fieldset>
+    <p class="note">Saving rewrites this commit${commits[0]&&c.sha!==commits[0].sha?" and every commit after it":""}, so their hashes change.
+      If the branch is already pushed you'll need to force&#8209;push. A backup of the old tip is kept under <span style="font-family:var(--mono)">refs/git-retcon/</span>.</p>
+    <div class="actions"><button class="btn primary" id="save">Save changes</button><button class="btn" id="cancel">Cancel</button></div>
+    <div class="err" id="err"></div>`;
+  $("aside").scrollTop=0;
+}
+function showNotice(r){
+  const n=$("#notice");
+  n.innerHTML=r.pushed
+   ?`<div class="notice warn"><button class="x" data-dismiss>✕</button><h3>Pushed history was rewritten</h3>
+     <p>GitHub still has the old commits. Don't Sync or pull in VS Code. It will report divergent branches. Force-push instead:</p>
+     <div class="cmd"><code>${esc(r.push_cmd)}</code><button class="btn" data-copy-cmd="${esc(r.push_cmd)}">Copy</button></div></div>`
+   :`<div class="notice"><button class="x" data-dismiss>✕</button><h3>Saved</h3>
+     <p>This commit hasn't been pushed yet, so a normal push works and no force is needed.</p></div>`;
+}
+$("#notice").addEventListener("click",async e=>{
+  const b=e.target.closest("button"); if(!b)return;
+  if(b.dataset.dismiss!==undefined)$("#notice").innerHTML="";
+  if(b.dataset.copyCmd){
+    try{await navigator.clipboard.writeText(b.dataset.copyCmd)}catch{const t=document.createElement("textarea");t.value=b.dataset.copyCmd;document.body.append(t);t.select();document.execCommand("copy");t.remove()}
+    b.textContent="Copied"; setTimeout(()=>b.textContent="Copy",1800);
+  }
+});
+function closePane(){selected=null;batchMode=false;picked.clear();$("#app").classList.remove("open");render()}
+$("#batchBtn").onclick=async()=>{
+  if(batchMode)return closePane();
+  batchMode=true; selected=null; $("#app").classList.add("open"); render();
+  if(!peopleList)try{peopleList=(await api("/api/people")).people}catch{peopleList=[]}
+  const me=info.identity;
+  const who=k=>`<div class="two"><div class="field"><label>Name</label><input data-b="${k}.name" placeholder="Leave unchanged"></div>
+    <div class="field"><label>Email</label><input data-b="${k}.email" placeholder="Leave unchanged"></div></div>`;
+  $("#pane").innerHTML=`
+    <h2>Batch edit <button class="x" id="close" title="Close">✕</button></h2>
+    <div class="full">Click commits on the left to pick them, or apply to the whole branch.</div>
+    <div class="field"><label>Apply to</label>
+      <label class="radio"><input type="radio" name="scope" value="selected"> <span id="lblSel"></span></label>
+      <label class="radio"><input type="radio" name="scope" value="all"> <span>Entire branch (${info.total} commits)</span></label>
+      <div class="links" style="float:none;margin-top:4px"><button class="link" id="pickLoaded">Pick all loaded</button><button class="link" id="pickNone">Clear</button></div></div>
+    <div class="field"><label>Only where the person is</label>
+      <select data-b="match"><option value="">Anyone</option>${peopleList.map(p=>`<option value="${esc(p.email)}">${esc(p.name)} &lt;${esc(p.email)}&gt; · ${p.count}</option>`).join("")}</select>
+      <div class="hint">Limits the author and committer changes below to commits by this person.</div></div>
+    <fieldset><legend>New author</legend><span class="links">${me.name?`<button class="link" data-buse="author">Use my identity</button>`:""}</span><div class="fs-body">${who("author")}</div></fieldset>
+    <fieldset><legend>New committer</legend><span class="links"><button class="link" data-bcopy="1">Same as author</button>${me.name?`<button class="link" data-buse="committer">Use my identity</button>`:""}</span><div class="fs-body">${who("committer")}</div></fieldset>
+    <fieldset><legend>Remove lines from messages</legend><div class="fs-body">
+      <textarea data-b="remove" style="min-height:90px" spellcheck="false" placeholder="One per line. Any message line containing this text is removed."></textarea>
+      <div class="chips"><button class="chip" data-add="/^Co-Authored-By:.*Claude/">Claude co-author</button><button class="chip" data-add="/^Claude-Session:/">Claude session link</button><button class="chip" data-add="/Generated with .*Claude Code/">“Generated with Claude Code”</button></div>
+      <div class="hint">Plain text matches case-insensitively. Wrap in /slashes/ for a regular expression. Empty fields above are left alone.</div></div></fieldset>
+    <fieldset><legend>Spread commit dates</legend><span class="links"><label class="radio" style="margin:0;font-size:12.5px"><input type="checkbox" id="dOn"> Enable</label></span>
+      <div class="fs-body" id="dBody" hidden>
+        <div class="two"><div class="field"><label>From</label><input type="datetime-local" data-b="d.start"></div>
+          <div class="field"><label>To</label><input type="datetime-local" data-b="d.end"></div></div>
+        <div class="two"><div class="field"><label>Work starts</label><input type="time" data-b="d.from" value="09:00"></div>
+          <div class="field"><label>Work ends</label><input type="time" data-b="d.to" value="18:00"></div></div>
+        <div class="two"><div class="field"><label>Min. gap between commits</label>
+          <div class="dt" style="grid-template-columns:1fr 96px"><input type="number" min="1" data-b="d.gap" value="20"><select data-b="d.unit"><option value="60">minutes</option><option value="3600">hours</option><option value="86400">days</option></select></div></div>
+          <div class="field"><label>Offset</label><input data-b="d.tz" maxlength="6" spellcheck="false" autocomplete="off"></div></div>
+        <label class="radio"><input type="checkbox" data-b="d.weekdays" checked> Weekdays only</label>
+        <label class="radio"><input type="checkbox" data-b="d.committer" checked> Set the committer date too</label>
+        <div class="actions" style="margin-top:6px"><button class="btn" id="rand">Randomize &amp; preview</button></div>
+        <div class="hint">Oldest picked commit gets the earliest time, newest the latest, each at least the gap later, always inside working hours, with random minutes and seconds. Same result on Apply as in Preview until you randomize again. Applies to every commit in “Apply to”, whatever the person filter says.</div>
+      </div></fieldset>
+    <div class="actions"><button class="btn" id="bprev">Preview</button><button class="btn primary" id="bapply" disabled>Apply</button></div>
+    <div id="bout"></div><div class="err" id="err"></div>`;
+  const r=document.querySelector(`[name=scope][value=${picked.size?"selected":"all"}]`);r.checked=true;updScope();
+  initDates();
+};
+function updScope(){
+  const l=$("#lblSel"); if(!l)return;
+  l.textContent=`Picked commits (${picked.size})`; resetPrev();
+}
+function resetPrev(){const a=$("#bapply");if(a){a.disabled=true;a.textContent="Apply"}const o=$("#bout");if(o)o.innerHTML=""}
+const bval=k=>document.querySelector(`[data-b="${k}"]`).value;
+const bchk=k=>document.querySelector(`[data-b="${k}"]`).checked;
+let seed=1;
+const pad=n=>String(n).padStart(2,"0");
+const localISO=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+function initDates(){
+  const now=new Date(), a=new Date(now); a.setDate(a.getDate()-7); a.setHours(9,0,0,0);
+  document.querySelector('[data-b="d.start"]').value=localISO(a);
+  document.querySelector('[data-b="d.end"]').value=localISO(now);
+  const o=-now.getTimezoneOffset(), sg=o<0?"-":"+", ab=Math.abs(o);
+  document.querySelector('[data-b="d.tz"]').value=sg+pad(Math.floor(ab/60))+pad(ab%60);
+}
+const bspec=dry=>({dry,scope:document.querySelector("[name=scope]:checked").value,shas:[...picked],
+  match:{email:bval("match")},author:{name:bval("author.name"),email:bval("author.email")},
+  committer:{name:bval("committer.name"),email:bval("committer.email")},remove:bval("remove"),
+  dates:$("#dOn").checked?{start:bval("d.start"),end:bval("d.end"),from:bval("d.from"),to:bval("d.to"),tz:bval("d.tz"),
+    gap:Math.round(parseFloat(bval("d.gap")||"0")*parseInt(bval("d.unit"))),weekdays:bchk("d.weekdays"),committer:bchk("d.committer"),seed}:null});
+const field=k=>document.querySelector(`[data-k="${k}"]`);
+$("#pane").addEventListener("input",()=>{if(batchMode)resetPrev()});
+$("#pane").addEventListener("change",e=>{
+  if(!batchMode)return;
+  if(e.target.id==="dOn")$("#dBody").hidden=!e.target.checked;
+  resetPrev();
+});
+$("#pane").addEventListener("click",async e=>{
+  const t=e.target.closest("button"); if(!t)return;
+  if(batchMode){
+    const set=(k,v)=>document.querySelector(`[data-b="${k}"]`).value=v;
+    if(t.id==="close")return closePane();
+    if(t.id==="rand"){seed=Math.floor(Math.random()*2**31);return $("#bprev").click()}
+    if(t.id==="pickLoaded"){commits.forEach(c=>picked.add(c.sha));render();document.querySelector("[name=scope][value=selected]").checked=true;return updScope()}
+    if(t.id==="pickNone"){picked.clear();render();return updScope()}
+    if(t.dataset.buse){set(t.dataset.buse+".name",info.identity.name);set(t.dataset.buse+".email",info.identity.email);return resetPrev()}
+    if(t.dataset.bcopy){set("committer.name",bval("author.name"));set("committer.email",bval("author.email"));return resetPrev()}
+    if(t.dataset.add){const ta=document.querySelector('[data-b="remove"]');ta.value=(ta.value&&!ta.value.endsWith("\n")?ta.value+"\n":ta.value)+t.dataset.add+"\n";return resetPrev()}
+    if(t.id==="bprev"||t.id==="bapply"){
+      const dry=t.id==="bprev"; $("#err").textContent=""; t.disabled=true;
+      try{
+        const r=await api("/api/batch",bspec(dry));
+        if(dry){
+          $("#bout").innerHTML=`<div class="prev"><div class="top">${r.changed?`${r.changed} of ${r.total} commits will change`:"No commits would change"}${r.rewritten>r.changed?` <span style="font-weight:400;color:var(--mute)">· ${r.rewritten-r.changed} more get new hashes</span>`:""}</div>
+            ${r.items.map(i=>`<div class="it"><span>${esc(i.subject)}</span><em>${esc(i.notes.join(", "))}</em></div>`).join("")}
+            ${r.changed>r.items.length?`<div class="it"><em>…and ${r.changed-r.items.length} more</em></div>`:""}</div>`;
+          const a=$("#bapply"); a.disabled=!r.changed; a.textContent=`Apply to ${r.changed} commit${r.changed===1?"":"s"}`;
+        }else{
+          const n=Math.max(commits.length,PAGE);
+          commits=await load(0,n); info=await api("/api/info"); showNotice(r);
+          toast(`Done · ${r.changed} commit${r.changed===1?"":"s"} changed`); closePane();
+        }
+      }catch(err){$("#err").textContent=err.message}
+      t.disabled=false; if(dry&&$("#bapply"))$("#bapply").disabled=$("#bapply").textContent==="Apply";
+      return;
+    }
+    return;
+  }
+  if(t.id==="close"||t.id==="cancel")return closePane();
+  if(t.dataset.use){const k=t.dataset.use;field(k+".name").value=info.identity.name;field(k+".email").value=info.identity.email}
+  if(t.dataset.copy)for(const f of["name","email","date","tz"])field("committer."+f).value=field("author."+f).value;
+  if(t.id==="save"){
+    const g=(k,f)=>field(k+"."+f).value;
+    const body={sha:selected,message:field("message").value,
+      author:{name:g("author","name"),email:g("author","email"),date:g("author","date"),tz:g("author","tz")},
+      committer:{name:g("committer","name"),email:g("committer","email"),date:g("committer","date"),tz:g("committer","tz")}};
+    t.disabled=true; t.textContent="Saving…"; $("#err").textContent="";
+    try{
+      const idx=commits.findIndex(c=>c.sha===selected), n=commits.length;
+      const r=await api("/api/edit",body);
+      commits=await load(0,n); info=await api("/api/info");
+      showNotice(r);
+      toast(`Saved · ${r.rewritten} commit${r.rewritten>1?"s":""} rewritten`);
+      openPane(commits[idx].sha);
+    }catch(err){t.disabled=false;t.textContent="Save changes";$("#err").textContent=err.message}
+  }
+});
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"&&selected)closePane();
+  if((e.metaKey||e.ctrlKey)&&e.key==="Enter"&&selected)$("#save")?.click();
+});
+(async()=>{
+  try{
+    info=await api("/api/info");
+    $("#repo").textContent=info.name; $("#branch").textContent=info.branch; $("#root").textContent=info.root;
+    document.title=info.name+" · git-retcon";
+    if(info.busy)$("#notice").innerHTML=`<div class="notice warn"><h3>A ${esc(info.busy)} is in progress</h3><p>Editing is blocked until you finish or abort it.</p></div>`;
+    else if(info.dirty)$("#notice").innerHTML=`<div class="notice"><h3>You have uncommitted changes</h3><p>They won't be touched. Only commits are rewritten.</p></div>`;
+    commits=await load(0,PAGE); render();
+  }catch(e){$("#list").innerHTML=`<div class="msg">${esc(e.message)}</div>`}
+})();
+</script></body></html>

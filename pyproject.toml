@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "git-retcon"
+dynamic = ["version"]
+description = "Browse a repo's commits and edit message, author, committer and dates from a local web page."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+authors = [{ name = "Rishabh Keshri", email = "rishabh.1keshri@gmail.com" }]
+keywords = ["git", "history", "rewrite", "commit", "author", "dates"]
+classifiers = [
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/rkeshri04/git-retcon"
+Issues = "https://github.com/rkeshri04/git-retcon/issues"
+
+[project.scripts]
+git-retcon = "git_retcon.cli:main"
+
+[tool.hatch.version]
+path = "src/git_retcon/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/git_retcon"]

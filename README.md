@@ -2,9 +2,9 @@
 
 Fix your git history from a clean web page instead of the command line.
 
-Run one Python file inside any repo. It opens a page in your browser where you can browse your commits and change the **message**, **author**, **committer** and **date** of any of them. You can also change many commits at once.
+Run one command inside any repo. It opens a page in your browser where you can browse your commits and change the **message**, **author**, **committer** and **date** of any of them. You can also change many commits at once.
 
-![All commits, newest first](screenshots/list-dark.png)
+![All commits, newest first](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/list-dark.png)
 
 ## Why
 
@@ -12,18 +12,22 @@ Maybe you committed with the wrong email. Maybe 10 commits landed within 30 minu
 
 ## Quick start
 
-You need **Python 3.8+** and **git**. There is nothing to install.
+You need **Python 3.8+** and **git**. Pick one:
 
 ```bash
 cd your-repo
-python3 /path/to/git_retcon.py
+uvx git-retcon               # run without installing (uv)
+pipx run git-retcon          # run without installing (pipx)
+pipx install git-retcon      # or install it once, then run: git-retcon
 ```
+
+Once installed, `git retcon` works too, because git treats any `git-retcon` program on your `PATH` as a subcommand.
 
 Your browser opens automatically. To point it at another folder, or pick a port:
 
 ```bash
-python3 git_retcon.py ~/code/my-app
-python3 git_retcon.py --port 8765 --no-open
+git-retcon ~/code/my-app
+git-retcon --port 8765 --no-open
 ```
 
 Press `Ctrl+C` in the terminal to stop it. It only listens on your own computer (`127.0.0.1`).
@@ -44,7 +48,7 @@ Click a commit. A panel opens where you can change:
 
 Handy shortcuts: **Use my identity** fills in your `git config` name and email, and **Same as author** copies the author to the committer.
 
-![Editing a commit](screenshots/edit-dark.png)
+![Editing a commit](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/edit-dark.png)
 
 ### Edit many commits at once
 
@@ -56,7 +60,7 @@ Click **Batch edit**, pick the commits you want (or choose the whole branch), an
 
 Always press **Preview** first. It tells you how many commits will change and shows what happens to each one. **Apply** only turns on after a preview.
 
-![Batch edit with a preview](screenshots/batch-dark.png)
+![Batch edit with a preview](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/batch-dark.png)
 
 ## After you save
 
@@ -66,7 +70,7 @@ Editing a commit gives it, and every commit after it, a new hash. That is how gi
 
 When that applies, the page shows the exact command with a **Copy** button:
 
-![Force-push warning](screenshots/done-dark.png)
+![Force-push warning](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/done-dark.png)
 
 ```bash
 git push --force-with-lease origin main
@@ -89,20 +93,20 @@ If you only edited commits that were never pushed, a normal `git push` works.
 
 - The "authored by X, committed by Y" line on GitHub appears only when the author and committer differ. A leftover `Co-Authored-By:` line in a message also shows a second person. Remove it with the batch tool.
 - Dates are saved with the timezone offset you choose. GitHub shows them in each viewer's own timezone.
-- It is one file with no dependencies, so you can read it, copy it, or drop it into any project.
+- It has no dependencies: Python's standard library and your own `git` are all it uses.
 
 ## Light theme
 
 The page follows your system setting, so it also comes in light.
 
 <p>
-  <img src="screenshots/list-light.png" width="49%" alt="Commit list, light theme">
-  <img src="screenshots/edit-light.png" width="49%" alt="Edit panel, light theme">
+  <img src="https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/list-light.png" width="49%" alt="Commit list, light theme">
+  <img src="https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/edit-light.png" width="49%" alt="Edit panel, light theme">
 </p>
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep it a single file with no dependencies.
+Issues and pull requests are welcome. Please keep it free of dependencies. To run from a checkout: `python3 -m git_retcon` with `src/` on `PYTHONPATH` (or `uv run git-retcon`).
 
 ## License
 
