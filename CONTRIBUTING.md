@@ -40,6 +40,8 @@ for i in 1 2 3 4 5; do git commit --allow-empty -m "commit $i"; done
 - **No dependencies.** Python's standard library and plain JavaScript only. No build step.
 - **All history changes go through `run_rewrite`** in `cli.py`. It saves a backup ref first. Please don't add another way to write commits.
 - **Keep the safety checks.** The server binds to `127.0.0.1` only, checks the `Host` header, and requires a per-run token. Git is always called with an argument list, never through a shell. Anything shown in the page goes through `esc()` or `textContent`.
+- **Run the tests:** `pip install pytest && pytest` (or `uv run --with pytest pytest`). They build temporary repos and start the real server, so they never touch your own repos. CI runs them on Linux, macOS and Windows for every pull request.
+- **Security fixes come with a test.** Add a failing test to `tests/test_security.py` first, then fix it.
 - **Check your change by hand** on a scratch repo: browse, edit one commit, run a batch preview and apply, and confirm the backup ref (`git for-each-ref refs/git-retcon`) restores the old history.
 - **Update the README** when something a user sees changes.
 

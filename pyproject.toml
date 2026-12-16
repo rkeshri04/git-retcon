@@ -21,6 +21,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+test = ["pytest"]
+
 [project.urls]
 Homepage = "https://github.com/rkeshri04/git-retcon"
 Issues = "https://github.com/rkeshri04/git-retcon/issues"
@@ -33,3 +36,7 @@ path = "src/git_retcon/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/git_retcon"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

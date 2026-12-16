@@ -1,0 +1,177 @@
+"""One test per attack or mistake we have found. When a new security bug is found,
+add its failing test here first, then fix it."""
+import os
+import re
+import socket
+import subprocess
+
+import pytest
+
+from conftest import GIT_ENV, edit_body, git
+
+SRC_CLI = os.path.join(os.path.dirname(__file__), "..", "src", "git_retcon", "cli.py")
+
+
+# ---- 1. loopback only -------------------------------------------------------
+def test_bind_address_is_loopback_in_source():
+    src = open(SRC_CLI, encoding="utf-8").read()
+    assert 'ThreadingHTTPServer(("127.0.0.1"' in src
+    assert "0.0.0.0" not in src and 'ThreadingHTTPServer(("",' not in src
+
+
+def test_not_reachable_on_other_interfaces(server):
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))          # no packet is sent; picks the outbound interface
+        lan = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pytest.skip("no non-loopback interface")
+    if lan.startswith("127."):
+        pytest.skip("no non-loopback interface")
+    c = socket.socket()
+    c.settimeout(2)
+    assert c.connect_ex((lan, server.port)) != 0
+    c.close()
+
+
+# ---- 2. CSRF token ------------------------------------------------------------
+def test_token_is_long_and_random(server):
+    assert len(server.token) >= 43               # 32 bytes, url-safe base64
+
+
+@pytest.mark.parametrize("path", ["/api/info", "/api/people", "/api/commits"])
+def test_api_get_needs_token(server, path):
+    assert server.request("GET", path, token=None)[0] == 403
+    assert server.request("GET", path, token="wrong")[0] == 403
+    assert server.request("GET", path)[0] == 200
+
+
+@pytest.mark.parametrize("path", ["/api/edit", "/api/batch"])
+def test_api_post_needs_token(server, path):
+    assert server.request("POST", path, {}, token=None)[0] == 403
+    assert server.request("POST", path, {}, token="wrong")[0] == 403
+
+
+def test_get_never_changes_the_repo(server, repo):
+    before = git(repo, "for-each-ref") + git(repo, "rev-parse", "HEAD")
+    for p in ("/", "/style.css", "/api/info", "/api/people", "/api/commits?skip=0&limit=3"):
+        server.request("GET", p)
+    for p in ("/api/edit", "/api/batch"):          # a GET on a write route must not write
+        assert server.request("GET", p)[0] == 404
+    assert git(repo, "for-each-ref") + git(repo, "rev-parse", "HEAD") == before
+
+
+# ---- 3. DNS rebinding / Host header -------------------------------------------
+@pytest.mark.parametrize("host", ["evil.com", "evil.com:1", "127.0.0.1", "localhost", "127.0.0.1:1", "localhost:1",
+                                  "127.0.0.1.evil.com", "", "[::1]"])
+def test_bad_host_is_rejected(server, host):
+    assert server.request("GET", "/", host=host)[0] == 403
+    assert server.request("GET", "/api/info", host=host)[0] == 403
+
+
+def test_good_hosts_are_accepted(server):
+    assert server.request("GET", "/", host="127.0.0.1:%d" % server.port)[0] == 200
+    assert server.request("GET", "/", host="localhost:%d" % server.port)[0] == 200
+
+
+# ---- 4. injection through commit ids and push command -----------------------------
+@pytest.mark.parametrize("bad", ["--output=x", "-x", "HEAD", "main", "HEAD~1", "abc1234", "zz" * 20, ""])
+def test_non_hex_commit_ids_are_rejected(server, bad):
+    c = server.commits()[0]
+    assert server.api("POST", "/api/edit", edit_body(c, sha=bad))[0] == 400
+    spec = {"scope": "selected", "shas": [bad], "author": {"name": "X", "email": "x@x"}, "dry": True}
+    assert server.api("POST", "/api/batch", spec)[0] == 400
+
+
+def test_sha_with_suffix_is_rejected(server):
+    c = server.commits()[0]
+    assert server.api("POST", "/api/edit", edit_body(c, sha=c["sha"] + "^"))[0] == 400
+
+
+def test_push_command_is_shell_quoted(repo, tmp_path):
+    import shlex
+    from git_retcon import cli
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(repo, "remote", "add", "origin", str(bare))
+    branch = "feat;touch${IFS}PWNED;$(id)"
+    git(repo, "checkout", "-q", "-b", branch)
+    git(repo, "push", "-q", "-u", "origin", branch)
+    cli.REPO = str(repo)
+    _, cmd = cli.upstream_info()
+    parts = shlex.split(cmd)
+    assert parts == ["git", "push", "--force-with-lease", "origin", branch]   # one argument, no shell syntax
+    assert not (repo / "PWNED").exists()
+    if os.name != "nt":
+        # Prove it with a real shell: unquoted, the ; and $() would run commands.
+        tail = cmd[len("git push --force-with-lease "):]
+        out = subprocess.run(["sh", "-c", 'for a in %s; do echo "[$a]"; done' % tail], cwd=str(repo),
+                             capture_output=True, text=True)
+        assert out.stdout.splitlines() == ["[origin]", "[%s]" % branch]
+        assert not (repo / "PWNED").exists()
+
+
+def test_commit_message_never_reaches_a_command_line():
+    src = open(SRC_CLI, encoding="utf-8").read()
+    assert "shell=True" not in src and "os.system" not in src and "os.popen" not in src
+
+
+# ---- 5. XSS: static guard for the page ------------------------------------------
+RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy)\b|\bsubj\b")
+
+
+def _strip_esc(expr):
+    pat = re.compile(r"esc\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+    while pat.search(expr):
+        expr = pat.sub("", expr)
+    return expr
+
+
+def test_page_escapes_every_git_value():
+    html = open(os.path.join(os.path.dirname(SRC_CLI), "index.html"), encoding="utf-8").read()
+    script = html[html.index("<script>"):]
+    bad = []
+    for expr in re.findall(r"\$\{((?:[^{}]|\{[^{}]*\})*)\}", script):
+        rest = _strip_esc(expr)
+        rest = re.sub(r"\b\w+\.(name|sha)\s*(\?|===|!==)", "", rest)          # conditions, not output
+        rest = re.sub(r"has\(\w+\.sha\)|commits\[0\]\.sha|\.slice\(", "", rest)
+        if RISKY.search(rest):
+            bad.append(expr)
+    assert not bad, "git data inserted without esc(): %r" % bad
+
+
+def test_page_has_no_dangerous_apis():
+    html = open(os.path.join(os.path.dirname(SRC_CLI), "index.html"), encoding="utf-8").read()
+    for word in ("eval(", "document.write", "new Function", "insertAdjacentHTML"):
+        assert word not in html
+
+
+def test_hostile_text_is_served_as_data_not_markup(server, repo):
+    git(repo, "commit", "-q", "--allow-empty", "-m", "<img src=x onerror=alert(1)>")
+    assert server.commits()[0]["message"] == "<img src=x onerror=alert(1)>"   # raw JSON; page escapes it
+
+
+# ---- 6. response headers, size cap ------------------------------------------------
+@pytest.mark.parametrize("path", ["/", "/style.css", "/api/info"])
+def test_security_headers(server, path):
+    _, r, _ = server.request("GET", path)
+    assert "default-src 'none'" in r.getheader("Content-Security-Policy")
+    assert "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
+    assert r.getheader("X-Frame-Options") == "DENY"
+    assert r.getheader("X-Content-Type-Options") == "nosniff"
+    assert r.getheader("Referrer-Policy") == "no-referrer"
+    assert r.getheader("Cache-Control") == "no-store"
+
+
+def test_oversize_post_is_rejected(server):
+    try:
+        status = server.request("POST", "/api/edit", "x" * 2_000_000)[0]
+    except (BrokenPipeError, ConnectionResetError):
+        status = 413           # the server closed the connection without reading the body
+    assert status == 413
+
+
+def test_token_only_appears_on_the_page_itself(server):
+    assert server.token not in server.request("GET", "/style.css")[2].decode()
+    assert server.token in server.request("GET", "/")[2].decode()
