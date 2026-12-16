@@ -125,7 +125,7 @@ def test_commit_message_never_reaches_a_command_line():
 
 
 # ---- 5. XSS: static guard for the page ------------------------------------------
-RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy|backup|matched|path|error|gitignore|untrack_cmd)\b|\bsubj\b")
+RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|push_cmds|branch|root|busy|backup|matched|path|error|gitignore|untrack_cmd|undo|ref|by_content|skipped_refs)\b|\bsubj\b")
 
 
 def _strip_esc(expr):
@@ -341,3 +341,63 @@ def test_untrack_never_reads_paths_from_the_client(pserver, prepo):
     assert status == 200 and r["untrack"] == {"done": True, "count": 1}
     left = git(prepo, "ls-files").splitlines()
     assert "keep.txt" in left and "config/secrets.env" in left and ":(top)evil" not in left
+
+
+# ---- purge, phase 3: scope, content matching, many refs ------------------------------------------------------
+@pytest.mark.parametrize("scope", ["--all", "everything", "ALL", "", None, 1, ["all"], True])
+def test_purge_scope_must_be_one_of_the_known_values(pserver, prepo, scope):
+    before = git(prepo, "for-each-ref")
+    status, r = _purge(pserver, "config/secrets.env", scope=scope, dry=True)
+    assert status == 400 and "Scope" in r["error"]
+    assert git(prepo, "for-each-ref") == before
+
+
+@pytest.mark.parametrize("blobs", ["true", "yes", 1, 0, None, ["abc"], {"x": 1}, "e69de29bb2d1d6434b8b29ae775ad8c28d6d68c8"])
+def test_purge_blobs_needs_a_real_boolean_and_never_takes_ids_from_the_client(pserver, blobs):
+    status, r = _purge(pserver, "config/secrets.env", blobs=blobs, dry=True)
+    assert status == 400 and "Blobs must be true or false" in r["error"]
+
+
+def test_purge_ref_list_from_the_client_is_ignored(pserver, prepo):
+    """Which refs get rewritten comes from git, never from the request."""
+    git(prepo, "branch", "feature", "main~2")
+    git(prepo, "tag", "keepme", "main~2")
+    status, r = _purge(pserver, "config/secrets.env", scope="all", refs=["refs/heads/nothing", "--all"],
+                       branches=["--delete"], tags=[], dry=True)
+    assert status == 200 and r["refs_total"] == 3                              # main, feature, keepme
+
+
+def test_purge_path_text_stays_out_of_git_in_every_scope(pserver, prepo):
+    before = git(prepo, "for-each-ref") + git(prepo, "rev-parse", "HEAD")
+    for scope in ("branch", "all"):
+        for magic in (":(glob)**", ":(top)config", "--all", "-rf"):
+            status, r = _purge(pserver, magic, scope=scope, blobs=True)
+            assert status == 400 and "Nothing to do" in r["error"]
+    assert git(prepo, "for-each-ref") + git(prepo, "rev-parse", "HEAD") == before
+
+
+def test_purge_everywhere_never_writes_in_a_preview(pserver, prepo):
+    git(prepo, "branch", "feature", "main~2")
+    git(prepo, "tag", "-a", "-m", "m", "v1", "main~2")
+    before, objects = git(prepo, "for-each-ref"), git(prepo, "count-objects", "-v")
+    status, r = _purge(pserver, "config/secrets.env", scope="all", blobs=True, untrack=True, dry=True)
+    assert status == 200 and "untrack" not in r and "backup" not in r
+    assert git(prepo, "for-each-ref") == before and git(prepo, "count-objects", "-v") == objects
+
+
+def test_undo_commands_for_odd_ref_names_cannot_run_anything(pserver, prepo):
+    """Branch names may hold ; $() and backticks. The commands we print for the user to paste are quoted."""
+    git(prepo, "branch", "a;b$(id)`id`", "main~2")
+    r = _purge(pserver, "config/secrets.env", scope="all")[1]
+    odd = [c for c in r["undo"] if "$(id)" in c]
+    assert odd and all("'refs/heads/a;b$(id)`id`'" in c for c in odd)
+    assert all(c.startswith(("git reset --hard ", "git update-ref ")) for c in r["undo"])
+
+
+def test_backup_refs_for_other_branches_live_only_under_the_backup_namespace(pserver, prepo):
+    git(prepo, "branch", "feature", "main~2")
+    git(prepo, "tag", "v1", "main~2")
+    r = _purge(pserver, "config/secrets.env", scope="all")[1]
+    refs = git(prepo, "for-each-ref", "--format=%(refname)", "refs/git-retcon").splitlines()
+    assert refs and all(x.startswith("refs/git-retcon/backup-") for x in refs)
+    assert all(b["backup"] in refs for b in r["backups"])

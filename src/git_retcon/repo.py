@@ -54,13 +54,44 @@ def commit_sha(x):
     return gits("rev-parse", "--verify", x + "^{commit}")
 
 
-def upstream_info():
+def upstream_parts():
+    """(upstream ref or "", remote, branch) for the checked-out branch; origin if it has none."""
     up = gits("rev-parse", "--abbrev-ref", "@{upstream}", check=False)
     if up and "/" in up:
         remote, branch = up.split("/", 1)
     else:
         remote, branch = "origin", gits("rev-parse", "--abbrev-ref", "HEAD")
+    return up, remote, branch
+
+
+def upstream_info():
+    up, remote, branch = upstream_parts()
     return up, f"git push --force-with-lease {shlex.quote(remote)} {shlex.quote(branch)}"
+
+
+def push_all_cmds(remote):
+    """Force-push commands for every branch and every tag (used when all refs were rewritten)."""
+    r = shlex.quote(remote)
+    return [f"git push --force-with-lease --all {r}", f"git push --force {r} --tags"]
+
+
+def rewrite_refs(all_refs):
+    """The refs a rewrite moves: [{name, obj, commit}]. `obj` is what the ref holds (a tag object for an
+    annotated tag), `commit` the commit it ends at. Without all_refs that is just HEAD. With it, every local
+    branch and tag, plus HEAD itself when detached. Tags that end at a tree or blob are left out."""
+    head = gits("rev-parse", "HEAD")
+    if not all_refs:
+        return [{"name": "HEAD", "obj": head, "commit": head}]
+    rows = [l.split(" ") for l in gits("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags").splitlines()]
+    peeled = []
+    if rows:                                         # "<sha> commit <size>", or "<input> missing" for a tag on a tree
+        out = git("cat-file", "--batch-check", input="".join(f"{o}^{{commit}}\n" for _, o in rows).encode(), check=False)
+        peeled = [l.split(" ") for l in out.decode().splitlines()]
+    refs = [{"name": n, "obj": o, "commit": p[0] if len(p) == 3 and p[1] == "commit" else None}
+            for (n, o), p in zip(rows, peeled)]
+    if not gits("symbolic-ref", "-q", "HEAD", check=False):
+        refs.append({"name": "HEAD", "obj": head, "commit": head})
+    return refs
 
 
 def in_progress():
@@ -77,20 +108,36 @@ def is_dirty():
     return bool(gits("--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "-uno", check=False))
 
 
-def make_backup(head):
-    """Create refs/git-retcon/backup-<time>[-n] pointing at head. Never overwrites an
-    existing backup, and confirms the ref really exists before the caller moves anything."""
+def make_backups(head, extra=()):
+    """Back up the old tip as refs/git-retcon/backup-<time>[-n] and, for every other ref in `extra`
+    [(refname, object id)], as backup-<time>[-n]-all/<refname without "refs/">. All are created in one
+    transaction, never overwrite an existing backup, and are read back before the caller moves anything.
+    Returns (the backup of head, {refname: backup ref})."""
     base = BACKUP_PREFIX + time.strftime("%Y%m%d-%H%M%S")
     for n in range(100):
         ref = base if n == 0 else f"{base}-{n}"
+        mirrors = {name: f"{ref}-all/{name[len('refs/'):]}" for name, _ in extra}
+        want = {ref: head, **{mirrors[name]: obj for name, obj in extra}}
         try:
-            git("update-ref", ref, head, "") 
+            git("update-ref", "--stdin", input="".join(f"create {r} {o}\n" for r, o in want.items()).encode())
         except ValueError:
             continue
-        if gits("rev-parse", "--verify", ref) != head:
+        made = dict(l.split(" ") for l in gits("for-each-ref", "--format=%(refname) %(objectname)", ref, ref + "-all").splitlines())
+        if made != want:
+            delete_refs(list(want))
             raise ValueError("Could not confirm the backup; nothing was changed.")
-        return ref
+        return ref, mirrors
     raise ValueError("Could not create a backup ref; nothing was changed.")
+
+
+def make_backup(head):
+    return make_backups(head)[0]
+
+
+def delete_refs(refs):
+    """Delete refs in one transaction (all or none)."""
+    if refs:
+        git("update-ref", "--stdin", input="".join(f"delete {r}\n" for r in refs).encode())
 
 
 def list_backups():

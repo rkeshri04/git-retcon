@@ -184,13 +184,19 @@ $("#purgeBtn").onclick=()=>{
       <input id="hq" data-nopreview placeholder="Find a file that was ever committed" autocomplete="off" spellcheck="false">
       <div id="hres"></div>
       <div class="hint">Every path this branch ever held, largest first. Click one to add it above.</div></div>
+    <fieldset><legend>Where to remove them</legend><div class="fs-body">
+      <label class="radio"><input type="radio" name="pscope" value="branch" checked> <span>This branch only (<b>${esc(info.branch)}</b>)</span></label>
+      <label class="radio"><input type="radio" name="pscope" value="all"> <span>Every local branch and tag</span></label>
+      <div class="hint">With every branch and tag, they are all rewritten together so they stay consistent. Annotated tags are re-created on the new commits (their signatures are dropped). Each ref that moves gets its own backup. Remote-tracking branches and stashes are not rewritten.</div></div></fieldset>
+    <label class="radio"><input type="checkbox" id="pblobs"> <span>Also remove copies of the same content</span></label>
+    <div class="hint" style="margin-top:-2px">Catches a listed file that was renamed or copied: any other path holding the same file content is removed too. The preview lists them. Empty files are never matched this way.</div>
     <fieldset><legend>Commits left empty</legend><div class="fs-body">
       <label class="radio"><input type="radio" name="empty" value="keep" checked> <span>Keep them</span></label>
       <label class="radio"><input type="radio" name="empty" value="drop"> <span>Drop them</span></label>
       <div class="hint">A commit that only added the purged files ends up empty. Dropping removes those commits; commits that were already empty, merges and the first commit are never dropped.</div></div></fieldset>
     <label class="radio"><input type="checkbox" id="puntrack" data-nopreview> <span>Also untrack in my working copy</span></label>
     <div class="hint" style="margin-top:-2px">Afterwards, removes the purged paths from git's index so they don't show up as new staged files. The files stay on disk. Skipped, with a message, if another git command holds the index.</div>
-    <p class="note">Other branches and tags are not rewritten, and the backup ref keeps the old history, so the files still exist in your repo until you use Finish purge below. Renamed files are not followed.</p>
+    <p class="note">The backup refs keep the old history, so the files still exist in your repo until you use Finish purge below. Unless you pick every branch and tag, the others are not rewritten. Renamed files are only followed with “copies of the same content”.</p>
     <div id="bout"></div>
     <div class="actions"><button class="btn" id="pprev">Preview</button><button class="btn primary" id="papply" disabled>Apply</button></div>
     <div class="err" id="err"></div>
@@ -202,7 +208,8 @@ $("#purgeBtn").onclick=()=>{
   $("aside").scrollTop=0; searchHistory("");
 };
 const purgeSpec=dry=>({dry,paths:document.querySelector('[data-p="paths"]').value.split("\n").map(x=>x.trim()).filter(Boolean),
-  empty:document.querySelector("[name=empty]:checked").value,untrack:$("#puntrack").checked});
+  empty:document.querySelector("[name=empty]:checked").value,scope:document.querySelector("[name=pscope]:checked").value,
+  blobs:$("#pblobs").checked,untrack:$("#puntrack").checked});
 const shortRef=x=>x.replace(/^refs\/(heads|tags)\//,"");
 const escList=a=>a.map(x=>esc(x)).join(", ");
 const plural=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
@@ -219,24 +226,36 @@ async function searchHistory(q){
   }catch(err){if(mine===hseq&&$("#hres"))$("#hres").textContent=err.message}
 }
 function purgePreview(r){
-  const refs=r.other_refs||[], more=r.matched_total-r.matched.length;
+  const refs=r.other_refs||[], more=r.matched_total-r.matched.length, skipped=r.skipped_refs||[], byContent=r.by_content||[];
   return `<div class="prev"><div class="top">${plural(r.changed,"commit")} will change${r.dropped?` · ${plural(r.dropped,"commit")} dropped`:""}</div>
     <div class="it"><span>Removes</span><em>${escList(r.matched)}${more>0?` …and ${more} more`:""}</em></div>
     ${r.items.map(i=>`<div class="it"><span>${esc(i.subject)}</span><em>${esc(i.notes.join(", "))}</em></div>`).join("")}
     ${r.changed>r.items.length?`<div class="it"><em>…and ${r.changed-r.items.length} more</em></div>`:""}</div>
+    ${byContent.length?`<div class="prev"><div class="top">${plural(r.by_content_total,"more path")} removed because the content matches</div>
+      <div class="it"><em>${escList(byContent)}${r.by_content_total>byContent.length?` …and ${r.by_content_total-byContent.length} more`:""}</em></div></div>`:""}
+    ${r.refs?`<div class="prev"><div class="top">${r.refs_moved} of ${plural(r.refs_total,"ref")} will move</div>
+      ${r.refs.map(x=>`<div class="it"><span>${esc(shortRef(x.ref))}</span><em>${x.moves?`${plural(x.commits,"commit")} rewritten`:"unchanged"}${x.annotated?" · annotated tag":""}</em></div>`).join("")}
+      ${r.refs_total>r.refs.length?`<div class="it"><em>…and ${r.refs_total-r.refs.length} more</em></div>`:""}</div>`:""}
+    ${skipped.length?`<div class="notice warn"><p>Not rewritten, they point at a file or folder and not a commit: <b>${escList(skipped.map(shortRef))}</b></p></div>`:""}
     ${r.pushed?`<div class="notice warn"><p>Some of these commits are already pushed. You will need to force-push afterwards.</p></div>`:""}
-    ${refs.length?`<div class="notice warn"><p>Still holds these files after the purge, because only this branch is rewritten: <b>${escList(refs.map(shortRef))}</b></p></div>`:""}`;
+    ${refs.length?`<div class="notice warn"><p>Still holds these files after the purge, because only this branch is rewritten (choose every branch and tag to include them): <b>${escList(refs.map(shortRef))}</b></p></div>`:""}`;
+}
+function undoAll(r){
+  const lines=r.undo, cmds=esc(lines.join("\n"));
+  return `<p>To undo, run these (the backups mirror the ref names under <span style="font-family:var(--mono)">refs/git-retcon/</span> and still hold the old files until you use Finish purge):</p>
+    <div class="cmd"><code style="white-space:pre">${cmds}</code><button class="btn" data-copy-cmd="${cmds}">Copy</button></div>
+    ${r.backups_total>lines.length?`<p>…and ${r.backups_total-lines.length} more refs, see <span style="font-family:var(--mono)">git for-each-ref refs/git-retcon</span>.</p>`:""}`;
 }
 function showPurgeNotice(r){
-  const refs=r.other_refs||[], u=r.untrack, copy=safe=>`<div class="cmd"><code style="white-space:pre">${safe}</code><button class="btn" data-copy-cmd="${safe}">Copy</button></div>`;
+  const pushCmds=r.scope==="all"?r.push_cmds:[r.push_cmd], refs=r.other_refs||[], u=r.untrack, copy=safe=>`<div class="cmd"><code style="white-space:pre">${safe}</code><button class="btn" data-copy-cmd="${safe}">Copy</button></div>`;
   $("#notice").innerHTML=`<div class="notice warn"><button class="x" data-dismiss>✕</button><h3>Purged ${plural(r.matched_total,"path")} from ${plural(r.changed,"commit")}${r.dropped?`, dropped ${r.dropped}`:""}</h3>
-    <p>To undo: <span style="font-family:var(--mono)">git reset --hard ${esc(r.backup)}</span>. The backup still holds the old files until you use Finish purge.</p>
+    ${r.backups&&r.scope==="all"?undoAll(r):`<p>To undo: <span style="font-family:var(--mono)">git reset --hard ${esc(r.backup)}</span>. The backup still holds the old files until you use Finish purge.</p>`}
     ${u&&u.done?`<p style="margin-top:8px">Untracked ${plural(u.count,"path")} in your index. The files are still on disk.</p>`:""}
     ${u&&!u.done?`<p style="margin-top:8px">The history was rewritten, but the index was not updated: ${esc(u.error)}</p>`:""}
     ${u&&u.done?"":`<p style="margin-top:8px">To stop git tracking your copies (they stay on disk):</p>${copy(esc(r.untrack_cmd))}`}
     <p style="margin-top:8px">To keep them from being added again, put this in <span style="font-family:var(--mono)">.gitignore</span> (not changed for you):</p>${copy(esc(r.gitignore.join("\n")))}
     ${r.pushed?`<p style="margin-top:8px">GitHub still has the old commits. Force-push:</p>
-     <div class="cmd"><code>${esc(r.push_cmd)}</code><button class="btn" data-copy-cmd="${esc(r.push_cmd)}">Copy</button></div>`:""}
+     ${pushCmds.map(c=>`<div class="cmd"><code>${esc(c)}</code><button class="btn" data-copy-cmd="${esc(c)}">Copy</button></div>`).join("")}`:""}
     ${refs.length?`<p style="margin-top:8px">Not rewritten, still contain the files: ${escList(refs.map(shortRef))}</p>`:""}
     <p style="margin-top:8px">A purge does not reach other copies. Anyone who already cloned keeps the old history, and a secret that leaked must be rotated, not just removed. When you're sure, open Purge files and use Finish purge to delete the backup and the old data for good.</p></div>`;
 }
@@ -280,7 +299,7 @@ $("#pane").addEventListener("click",async e=>{
         const r=await api("/api/purge",purgeSpec(dry));
         if(dry){
           $("#bout").innerHTML=purgePreview(r);
-          const a=$("#papply"); a.disabled=false; a.textContent=`Apply to ${plural(r.changed,"commit")}`;
+          const a=$("#papply"); a.disabled=false; a.textContent=`Apply to ${plural(r.changed,"commit")}`+(r.refs?` and ${plural(r.refs_moved,"ref")}`:"");
         }else{
           const n=Math.max(commits.length,PAGE);
           commits=await load(0,n); info=await api("/api/info"); showPurgeNotice(r);

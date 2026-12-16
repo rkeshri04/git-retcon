@@ -2,6 +2,7 @@
 import datetime
 import os
 import re
+import shlex
 
 import pytest
 
@@ -680,3 +681,297 @@ def test_info_reports_how_many_backups_exist(pserver, prepo):
     assert pserver.api("GET", "/api/info")[1]["backups"] == 1
     pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
     assert pserver.api("GET", "/api/info")[1]["backups"] == 0
+
+
+# ---- purge, phase 3: every branch and tag, and matching by content ------------------------------------------
+def ref_ids(repo):
+    return dict(l.split(" ", 1)[::-1] for l in git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags").splitlines())
+
+
+def multi(prepo):
+    """prepo plus: a branch off 'add app', a lightweight tag, an annotated tag, a tag of that tag, a tag on a tree
+    and a tag on the first commit (which never held the secret). History: init, add secret, add app, empty, touch both."""
+    git(prepo, "checkout", "-q", "-b", "feature", "main~2")
+    commit_files(prepo, {"src/feat.py": "f\n", SECRET: "KEY=feature\n"}, "feature work")
+    git(prepo, "checkout", "-q", "main")
+    git(prepo, "tag", "lw", "main~1")
+    git(prepo, "tag", "-a", "-m", "release one", "v1", "main~2")
+    git(prepo, "tag", "-a", "-m", "tag of a tag", "v1n", "v1")
+    git(prepo, "tag", "treetag", "main^{tree}")
+    git(prepo, "tag", "old", "main~4")
+
+
+def everywhere(server, *paths, **over):
+    return purge(server, *paths, scope="all", **over)
+
+
+def test_all_refs_rewrites_every_branch_and_tag_without_a_trace(pserver, prepo):
+    multi(prepo)
+    feat_blob = git(prepo, "rev-parse", "feature:src/feat.py")
+    status, r = everywhere(pserver, SECRET)
+    assert status == 200 and r["scope"] == "all" and r["other_refs"] == []
+    assert git(prepo, "log", "--format=%H", "--branches", "--tags", "--", SECRET) == ""
+    for ref in ("main", "feature", "lw", "v1"):
+        assert SECRET not in git(prepo, "ls-tree", "-r", "--name-only", ref + "^{commit}").splitlines()
+    assert git(prepo, "rev-parse", "feature:src/feat.py") == feat_blob            # other content intact
+
+
+def test_all_refs_keep_one_consistent_history(pserver, prepo):
+    multi(prepo)
+    git(prepo, "tag", "-d", "treetag")                                               # a tag on a tree is never rewritten
+    old_blobs = {git(prepo, "rev-parse", r + ":" + SECRET) for r in ("main", "main~3", "feature")}
+    everywhere(pserver, SECRET)
+    assert git(prepo, "merge-base", "main", "feature") == git(prepo, "rev-parse", "main~2")   # shared ancestor is the new one
+    assert git(prepo, "rev-parse", "feature~1") == git(prepo, "rev-parse", "main~2")
+    assert git(prepo, "rev-parse", "v1^{commit}") == git(prepo, "rev-parse", "main~2")
+    assert git(prepo, "rev-parse", "lw") == git(prepo, "rev-parse", "main~1")
+    # no commit reachable from any branch or tag still holds the old content of the secret
+    objs = git(prepo, "rev-list", "--objects", "--branches", "--tags")
+    for old in old_blobs:
+        assert old not in objs
+
+
+def test_all_refs_merges_stay_merges_across_branches(pserver, prepo):
+    git(prepo, "checkout", "-q", "-b", "side", "main~1")
+    commit_files(prepo, {"side.txt": "s\n"}, "side work")
+    git(prepo, "checkout", "-q", "main")
+    git(prepo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    status, r = everywhere(pserver, SECRET)
+    assert status == 200
+    assert git(prepo, "rev-parse", "main^2") == git(prepo, "rev-parse", "side")
+    assert git(prepo, "merge-base", "main", "side") == git(prepo, "rev-parse", "side")
+
+
+def test_annotated_tags_are_recreated_on_the_new_commits(pserver, prepo):
+    multi(prepo)
+    old_v1, old_old = git(prepo, "rev-parse", "v1"), git(prepo, "rev-parse", "old")
+    everywhere(pserver, SECRET)
+    assert git(prepo, "cat-file", "-t", "v1") == "tag" and git(prepo, "rev-parse", "v1") != old_v1
+    body = git(prepo, "cat-file", "-p", "v1")
+    assert "tag v1" in body and "tagger Old Name <old@example.com>" in body and body.endswith("release one")
+    assert git(prepo, "cat-file", "-t", "v1n") == "tag"                              # a tag of a tag is followed
+    assert git(prepo, "rev-parse", "v1n^{tag}^{commit}") == git(prepo, "rev-parse", "main~2")
+    assert git(prepo, "cat-file", "-p", "v1n").splitlines()[0] == git(prepo, "rev-parse", "v1").join(["object ", ""])
+    assert git(prepo, "rev-parse", "old") == old_old                                 # a tag nothing touched keeps its id
+
+
+def test_tag_signatures_are_dropped(pserver, prepo):
+    sig = "-----BEGIN PGP SIGNATURE-----\n\niQEzBAABCAAdFiEE\n-----END PGP SIGNATURE-----"
+    git(prepo, "tag", "-a", "-m", "signed release\n\n" + sig, "v2", "main~2")
+    everywhere(pserver, SECRET)
+    body = git(prepo, "cat-file", "-p", "v2")
+    assert "BEGIN PGP" not in body and body.endswith("signed release")
+
+
+def test_tags_on_trees_are_left_alone_and_reported(pserver, prepo):
+    multi(prepo)
+    before = git(prepo, "rev-parse", "treetag")
+    status, r = everywhere(pserver, SECRET)
+    assert status == 200 and r["skipped_refs"] == ["refs/tags/treetag"]
+    assert git(prepo, "rev-parse", "treetag") == before
+
+
+def test_all_refs_dry_run_equals_real_run_and_writes_nothing(pserver, prepo):
+    multi(prepo)
+    before, objects = ref_ids(prepo), git(prepo, "count-objects", "-v")
+    status, dry = everywhere(pserver, SECRET, dry=True)
+    assert status == 200 and ref_ids(prepo) == before and git(prepo, "for-each-ref", "refs/git-retcon") == ""
+    assert git(prepo, "count-objects", "-v") == objects                              # no tag or tree objects written either
+    status, real = everywhere(pserver, SECRET)
+    for k in ("changed", "total", "rewritten", "items", "matched", "refs", "refs_total", "refs_moved", "pushed", "push_cmds"):
+        assert dry[k] == real[k]
+    assert "backup" in real and "backup" not in dry
+
+
+def test_all_refs_preview_lists_what_happens_to_each_ref(pserver, prepo):
+    multi(prepo)
+    r = everywhere(pserver, SECRET, dry=True)[1]
+    by = {x["ref"]: x for x in r["refs"]}
+    assert r["refs_total"] == 7 and r["refs_moved"] == 5
+    assert by["refs/heads/main"]["moves"] and by["refs/heads/main"]["commits"] == 4
+    assert by["refs/heads/feature"]["commits"] == 3                                  # add secret, add app, feature work
+    assert by["refs/tags/v1"]["annotated"] and not by["refs/tags/lw"]["annotated"]
+    assert not by["refs/tags/old"]["moves"] and by["refs/tags/old"]["commits"] == 0
+    assert [x["moves"] for x in r["refs"]] == sorted((x["moves"] for x in r["refs"]), reverse=True)   # moved refs first
+
+
+def test_single_branch_mode_still_leaves_other_refs_alone(pserver, prepo):
+    multi(prepo)
+    others = {k: v for k, v in ref_ids(prepo).items() if k != "refs/heads/main"}
+    status, r = purge(pserver, SECRET)
+    assert status == 200 and r["scope"] == "branch" and "refs" not in r and "undo" not in r
+    assert {k: v for k, v in ref_ids(prepo).items() if k != "refs/heads/main"} == others
+    assert "refs/heads/feature" in r["other_refs"]
+
+
+def test_all_refs_each_moved_ref_gets_its_own_backup_and_undo_restores_everything(pserver, prepo):
+    multi(prepo)
+    before = ref_ids(prepo)
+    status, r = everywhere(pserver, SECRET)
+    assert r["backups_total"] == 5 and len(r["undo"]) == 5
+    assert r["backup"] == next(b["backup"] for b in r["backups"] if b["ref"] == "refs/heads/main")
+    assert len(git(prepo, "for-each-ref", "refs/git-retcon").splitlines()) == 5
+    assert ref_ids(prepo) != before
+    for cmd in r["undo"]:                                                            # run the commands we print
+        args = shlex.split(cmd)
+        git(prepo, *args[1:])
+    assert ref_ids(prepo) == before
+    assert git(prepo, "status", "--porcelain", "-uno") == ""
+
+
+def test_all_refs_undo_commands_are_shell_quoted(pserver, prepo):
+    git(prepo, "branch", "x;touch pwned".replace(" ", "_") + "$(id)", "main~2")
+    r = everywhere(pserver, SECRET)[1]
+    cmds = [c for c in r["undo"] if "$(id)" in c]
+    assert cmds and all("'refs/heads/x;touch_pwned$(id)'" in c for c in cmds)
+
+
+def test_all_refs_is_all_or_nothing(pserver, prepo):
+    """One ref can't be updated (locked): no ref moves and no backup is left behind."""
+    multi(prepo)
+    before = ref_ids(prepo)
+    lock = os.path.join(git(prepo, "rev-parse", "--absolute-git-dir"), "refs", "heads", "feature.lock")
+    open(lock, "w").close()
+    status, r = everywhere(pserver, SECRET)
+    assert status == 400
+    assert ref_ids(prepo) == before
+    assert git(prepo, "for-each-ref", "refs/git-retcon") == ""
+    os.remove(lock)
+    assert everywhere(pserver, SECRET)[0] == 200                                     # and it works once the lock is gone
+
+
+def test_all_refs_with_a_detached_head_moves_head_too(pserver, prepo):
+    multi(prepo)
+    git(prepo, "checkout", "-q", "--detach", "main")
+    old = git(prepo, "rev-parse", "HEAD")
+    status, r = everywhere(pserver, SECRET)
+    assert status == 200
+    assert git(prepo, "rev-parse", "HEAD") == git(prepo, "rev-parse", "main") != old
+    assert git(prepo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert git(prepo, "rev-parse", r["backup"]) == old
+
+
+def test_all_refs_refuses_a_branch_that_would_end_up_empty_and_names_it(pserver, prepo):
+    git(prepo, "checkout", "-q", "--orphan", "only")
+    git(prepo, "rm", "-rfq", ".")
+    commit_files(prepo, {SECRET: "x\n"}, "just the secret")
+    git(prepo, "checkout", "-q", "main")
+    before = ref_ids(prepo)
+    status, r = everywhere(pserver, SECRET)
+    assert status == 400 and "every file" in r["error"] and "only" in r["error"]
+    assert ref_ids(prepo) == before
+    assert purge(pserver, SECRET, dry=True)[0] == 200                                 # this branch alone is fine
+
+
+def test_all_refs_drop_empty_commits_consistently(pserver, prepo):
+    multi(prepo)
+    r = everywhere(pserver, SECRET, empty="drop")[1]
+    assert r["dropped"] == 1                                                         # "add secret" is shared by every ref
+    assert git(prepo, "rev-parse", "feature~1~1") == git(prepo, "rev-parse", "main~3")   # reattached to "init"
+    assert git(prepo, "merge-base", "main", "feature") == git(prepo, "rev-parse", "main~2")
+
+
+def test_all_refs_reports_push_commands_for_every_branch_and_tag(pserver, prepo, tmp_path):
+    multi(prepo)
+    remote = str(tmp_path / "remote.git")
+    os.makedirs(remote)
+    git(remote, "init", "-q", "--bare")
+    git(prepo, "remote", "add", "origin", remote)
+    git(prepo, "push", "-q", "origin", "--all")
+    git(prepo, "push", "-q", "origin", "--tags")
+    git(prepo, "fetch", "-q", "origin")
+    r = everywhere(pserver, SECRET)[1]
+    assert r["pushed"] is True
+    assert r["push_cmds"] == ["git push --force-with-lease --all origin", "git push --force origin --tags"]
+
+
+def test_all_refs_leaves_remote_tracking_refs_alone(pserver, prepo, tmp_path):
+    remote = str(tmp_path / "remote.git")
+    os.makedirs(remote)
+    git(remote, "init", "-q", "--bare")
+    git(prepo, "remote", "add", "origin", remote)
+    git(prepo, "push", "-q", "origin", "main")
+    git(prepo, "fetch", "-q", "origin")
+    tracked = git(prepo, "rev-parse", "origin/main")
+    everywhere(pserver, SECRET)
+    assert git(prepo, "rev-parse", "origin/main") == tracked
+
+
+def test_all_refs_then_finish_leaves_no_old_copy(pserver, prepo):
+    multi(prepo)
+    git(prepo, "tag", "-d", "treetag")                                               # a tag on a tree is never rewritten
+    old_blobs = [git(prepo, "rev-parse", "main:" + SECRET), git(prepo, "rev-parse", "feature:" + SECRET),
+                 git(prepo, "rev-parse", "main~4:README.md")]
+    old_secret = old_blobs[:2]
+    status, r = everywhere(pserver, SECRET, untrack=True)
+    assert pserver.api("GET", "/api/info")[1]["backups"] == r["backups_total"]
+    status, f = pserver.api("POST", "/api/finish", {"confirm": "finish purge"})
+    assert status == 200 and f["deleted"] == 5
+    assert git(prepo, "for-each-ref", "refs/git-retcon") == ""
+    objects = git(prepo, "rev-list", "--all", "--objects")
+    for b in old_secret:
+        assert b not in objects
+        with pytest.raises(RuntimeError):
+            git(prepo, "cat-file", "-e", b)
+    assert git(prepo, "rev-parse", "main:README.md") == old_blobs[2]                 # live history intact
+
+
+# ---- matching by content ---------------------------------------------------------------------------------
+def renamed_repo(prepo):
+    """The secret is renamed, and one version is also copied elsewhere; an empty file exists at both ends."""
+    git(prepo, "mv", SECRET, "config/renamed.txt")
+    git(prepo, "commit", "-q", "-m", "rename")
+    commit_files(prepo, {"copies/old-version.txt": "KEY=1\n", "keep/.gitkeep": "", "other/unrelated.txt": "mine\n"}, "copies")
+
+
+def test_without_the_option_a_renamed_file_survives(pserver, prepo):
+    renamed_repo(prepo)
+    status, r = purge(pserver, SECRET)
+    assert status == 200 and r["by_content"] == []
+    assert git(prepo, "show", "HEAD:config/renamed.txt") == "KEY=2"
+
+
+def test_blob_matching_catches_renames_and_copies_of_any_version(pserver, prepo):
+    renamed_repo(prepo)
+    status, r = purge(pserver, SECRET, blobs=True)
+    assert status == 200
+    assert r["by_content"] == ["config/renamed.txt", "copies/old-version.txt"] and r["by_content_total"] == 2
+    names = git(prepo, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert "config/renamed.txt" not in names and "copies/old-version.txt" not in names
+    assert "other/unrelated.txt" in names
+    assert git(prepo, "log", "--format=%H", "--", "config/renamed.txt", "copies/old-version.txt") == ""
+
+
+def test_blob_matching_never_matches_the_empty_file(pserver, prepo):
+    commit_files(prepo, {SECRET: "", "keep/.gitkeep": ""}, "empty secret for a while")
+    status, r = purge(pserver, SECRET, blobs=True)
+    assert status == 200 and r["by_content"] == []
+    assert git(prepo, "ls-tree", "-r", "--name-only", "HEAD").count(".gitkeep") == 1
+
+
+def test_blob_matching_takes_a_removed_folders_files_too(pserver, prepo):
+    commit_files(prepo, {"elsewhere/out.copy": "bin\n"}, "copy of a build file")
+    status, r = purge(pserver, "build/", blobs=True)
+    assert status == 200 and r["by_content"] == ["elsewhere/out.copy"]
+    assert git(prepo, "ls-tree", "-r", "--name-only", "HEAD").count("out") == 0
+
+
+def test_blob_matching_works_in_every_ref_and_in_a_dry_run(pserver, prepo):
+    multi(prepo)
+    git(prepo, "checkout", "-q", "feature")
+    commit_files(prepo, {"feature-copy.txt": "KEY=2\n"}, "copy on a branch")
+    git(prepo, "checkout", "-q", "main")
+    before = ref_ids(prepo)
+    dry = everywhere(pserver, SECRET, blobs=True, dry=True)[1]
+    assert dry["by_content"] == ["feature-copy.txt"] and ref_ids(prepo) == before
+    real = everywhere(pserver, SECRET, blobs=True)[1]
+    assert real["by_content"] == dry["by_content"] and real["refs"] == dry["refs"]
+    assert git(prepo, "ls-tree", "-r", "--name-only", "feature").count("feature-copy") == 0
+
+
+def test_untrack_also_covers_files_matched_by_content(pserver, prepo):
+    renamed_repo(prepo)
+    status, r = purge(pserver, SECRET, blobs=True, untrack=True)
+    assert r["untrack"]["done"] and r["untrack"]["count"] == 2
+    assert (prepo / "config" / "renamed.txt").exists()                              # still on disk
+    assert "config/renamed.txt" not in git(prepo, "ls-files").splitlines()

@@ -74,13 +74,17 @@ Commits that only added those files end up empty. Choose to **keep** them or **d
 
 ![Purging files with a preview](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/purge-dark.png)
 
+**Every branch and tag.** By default only the branch you have checked out is rewritten. Choose **Every local branch and tag** to rewrite them all in one go, so they stay consistent with each other. Annotated tags are re-created on the new commits (their signatures are dropped) and the preview shows what happens to each ref. Every ref that moves gets its own backup, and the refs are updated in a single step: if one of them can't be updated, none is. The result lists one undo command per ref. Remote-tracking branches and stashes are not rewritten, and a tag that points straight at a file or folder is skipped (the preview says so).
+
+**Renamed or copied files.** Tick **Also remove copies of the same content** and any other path that holds the same content as a file you listed (a rename, a copy, an older version moved elsewhere) is removed too. The preview lists those extra paths. Empty files are never matched this way. It reads every folder of every commit, so it is slower on big repos.
+
 **Find what to purge.** The **Search history** box lists every file the branch ever held, largest first, with how many commits changed it. Type to filter and click a result to add it to the list.
 
 **Stop tracking it locally.** Tick **Also untrack in my working copy** and, after the rewrite, the purged paths are removed from git's index. Your files stay on disk. It is off by default and is skipped with a message if another git command is using the index. Nothing is written to `.gitignore`; the result shows the exact lines to add and the `git rm --cached` command in case you want to run it yourself.
 
 **Finish purge.** A purge keeps the old history in a backup so you can undo it. When you are sure, **Finish purge** (type `finish purge` to confirm) deletes all git-retcon backups, expires the reflogs and runs `git gc --prune=now`. After that, undo is gone. Objects still reachable from other branches, tags, stashes, remote-tracking branches or your staged changes are kept, so untrack first.
 
-What a purge does not do: other branches and tags are not rewritten, renamed files are not followed, and the file contents in your working copy are left alone. Anyone who already cloned the repo keeps the old history, you need to force-push, and a leaked secret must be rotated, not just removed.
+What a purge does not do: unless you choose every branch and tag, the other branches and tags are not rewritten; renamed files are only followed with the content option; remote-tracking branches and stashes are left alone; and the file contents in your working copy are untouched. Anyone who already cloned the repo keeps the old history, you need to force-push, and a leaked secret must be rotated, not just removed.
 
 ## After you save
 
@@ -102,11 +106,11 @@ If you only edited commits that were never pushed, a normal `git push` works.
 
 ## Safety
 
-- Before every change, the old tip of your branch is saved as `refs/git-retcon/backup-<time>`. To undo, run `git reset --hard refs/git-retcon/backup-<time>`. List them with `git for-each-ref refs/git-retcon`.
+- Before every change, the old tip of your branch is saved as `refs/git-retcon/backup-<time>`. To undo, run `git reset --hard refs/git-retcon/backup-<time>`. (After a purge of every branch and tag, the other refs are saved as `refs/git-retcon/backup-<time>-all/heads/<name>` and `.../tags/<name>`; the result lists the exact command for each.) List them with `git for-each-ref refs/git-retcon`.
 - Editing never touches file contents: only the commit's message, people and dates change. **Purge files** is the one feature that changes what commits contain, and it removes only the paths you list.
 - Merge commits and branching history are kept.
 - GPG signatures on rewritten commits are dropped, because they would no longer be valid.
-- Only the branch you have checked out is rewritten. Other branches and tags that point at old commits are not moved. Purge tells you which of them still hold the files. Backups stay until you use **Finish purge**.
+- Only the branch you have checked out is rewritten, except when you choose **Every local branch and tag** in Purge files. Otherwise other branches and tags that point at old commits are not moved, and Purge tells you which of them still hold the files. Backups stay until you use **Finish purge**.
 - Rewriting shared history affects everyone who has it. Tell your team first.
 
 ## Good to know

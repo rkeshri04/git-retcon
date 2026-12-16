@@ -2,7 +2,7 @@
 import fnmatch, shlex
 
 from .engine import run_rewrite, tree_of
-from .repo import git, gits, in_progress, list_backups
+from .repo import git, gits, in_progress, list_backups, rewrite_refs
 
 
 MAX_PURGE_PATHS = 100
@@ -91,14 +91,44 @@ class Purger:
 
     def __init__(self, targets, dry):
         self.t, self.dry, self.memo, self.found = targets, dry, {}, set()
+        self.blobs, self.by_content = set(), set()    # content ids to remove wherever they sit; paths removed only for that
 
-    def entries(self, sha):
-        out = git("ls-tree", "-z", sha).split(b"\0")
+    def entries(self, sha, recursive=False):
+        out = git("ls-tree", "-z", *(["-r"] if recursive else []), sha).split(b"\0")
         for rec in out:
             if rec:
                 meta, _, name = rec.partition(b"\t")
                 mode, kind, osha = meta.decode().split(" ")
                 yield mode, kind, osha, name.decode("utf-8", "surrogateescape")
+
+    def collect(self, roots):
+        """Blob ids the path rules remove anywhere in these root trees, minus the empty file (it is the same
+        content in every empty file, so matching on it would take far too much). Sets `self.blobs`, which
+        makes strip() also remove any other path that holds one of them (renamed or copied files)."""
+        empty = gits("hash-object", "--stdin", input=b"")
+        blobs, seen = set(), set()
+
+        def whole(tree):                              # every file under a removed folder
+            if (tree, "*") not in seen:
+                seen.add((tree, "*"))
+                for _, kind, osha, _ in self.entries(tree, recursive=True):
+                    if kind == "blob":
+                        blobs.add(osha)
+
+        def walk(tree, base):
+            if (tree, base) in seen:
+                return
+            seen.add((tree, base))
+            for _, kind, osha, name in self.entries(tree):
+                path = base + name
+                if self.t.matches(path, name, kind):
+                    whole(osha) if kind == "tree" else blobs.add(osha) if kind == "blob" else None
+                elif kind == "tree" and self.t.descend(path):
+                    walk(osha, path + "/")
+
+        for root in roots:
+            walk(root, "")
+        self.blobs = blobs - {empty}
 
     def build(self, kept):
         data = b"".join(m.lstrip("0").encode() + b" " + n.encode("utf-8", "surrogateescape") + b"\0" + bytes.fromhex(h)
@@ -117,7 +147,12 @@ class Purger:
                     removed += 1
                     self.found.add(path + "/" if kind == "tree" else path)
                     continue
-                if kind == "tree" and self.t.descend(path):
+                if kind == "blob" and osha in self.blobs:
+                    removed += 1
+                    self.found.add(path)
+                    self.by_content.add(path)
+                    continue
+                if kind == "tree" and (self.blobs or self.t.descend(path)):
                     child, n = self.strip(osha, path + "/")
                     removed += n
                     if n and child is None:
@@ -143,16 +178,30 @@ def other_refs_with(targets, exclude):
 
 
 def purge(spec, dry):
+    """spec: paths, empty ("keep"/"drop"), scope ("branch"/"all"), blobs (also remove copies of the same
+    content), untrack. Dry and real runs take the same path through run_rewrite."""
     targets = PurgeTargets(spec.get("paths"))
     empty = spec.get("empty", "keep")
     if empty not in ("keep", "drop"):
         raise ValueError("Empty commits: choose keep or drop")
-    untrack = spec.get("untrack", False)
-    if not isinstance(untrack, bool):
-        raise ValueError("Untrack must be true or false")
+    scope = spec.get("scope", "branch")
+    if scope not in ("branch", "all"):
+        raise ValueError("Scope: choose branch or all")
+    for flag in ("untrack", "blobs"):
+        if not isinstance(spec.get(flag, False), bool):
+            raise ValueError(f"{flag.capitalize()} must be true or false")
+    everywhere = scope == "all"
+    listed = rewrite_refs(everywhere)
+    refs = [r for r in listed if r["commit"]]
+    tips = "".join(r["commit"] + "\n" for r in refs).encode()
     purger = Purger(targets, dry)
-    if purger.strip(gits("rev-parse", "HEAD^{tree}"))[0] is None:
-        raise ValueError("That would remove every file from the latest commit. Narrow the list.")
+    if spec.get("blobs", False):
+        purger.collect(set(gits("log", "--format=%T", "--stdin", input=tips).split()))
+    tip_tree = dict(l.split(" ") for l in gits("log", "--no-walk=unsorted", "--format=%H %T", "--stdin", input=tips).splitlines())
+    for r in refs:
+        if purger.strip(tip_tree[r["commit"]])[0] is None:
+            where = "the latest commit" if not everywhere else f"the latest commit of {shortname(r['name'])}"
+            raise ValueError(f"That would remove every file from {where}. Narrow the list.")
 
     def transform(lines, body, _sha=None):
         old = tree_of(lines)
@@ -161,26 +210,38 @@ def purge(spec, dry):
             return lines, body, []
         return [("tree " + new) if ln.startswith("tree ") else ln for ln in lines], body, [f"removed {n} path" + ("s" if n != 1 else "")]
 
-    res, _ = run_rewrite(None, transform, dry=dry, prune=empty == "drop")
+    res, _ = run_rewrite(None, transform, dry=dry, prune=empty == "drop", all_refs=everywhere)
     if not res["changed"]:
-        raise ValueError("Nothing to do: none of those paths exist in this branch's history.")
+        raise ValueError("Nothing to do: none of those paths exist in the history" + (" of any branch or tag." if everywhere else " of this branch."))
     found = sorted(purger.found)
-    res.update(matched=found[:50], matched_total=len(found),
-               other_refs=other_refs_with(targets, gits("symbolic-ref", "-q", "HEAD", check=False))[:50],
+    res.update(scope=scope, matched=found[:50], matched_total=len(found),
+               by_content=sorted(purger.by_content)[:50], by_content_total=len(purger.by_content),
+               other_refs=[] if everywhere else other_refs_with(targets, gits("symbolic-ref", "-q", "HEAD", check=False))[:50],
                gitignore=targets.gitignore_lines(), untrack_cmd=targets.untrack_cmd())
-    if untrack and not dry:
-        res["untrack"] = untrack_paths(targets)
+    if everywhere:
+        res["skipped_refs"] = [r["name"] for r in listed if not r["commit"]][:50]
+    if spec.get("untrack", False) and not dry:
+        res["untrack"] = untrack_paths(targets, purger.blobs)
     return res
 
 
-def untrack_paths(targets):
+def shortname(ref):
+    return ref[5:].split("/", 1)[-1] if ref.startswith("refs/") else ref
+
+
+def untrack_paths(targets, blobs=frozenset()):
     """Opt-in, after the history was rewritten: drop the purged paths from the index so git stops
     showing them as staged new files. The files on disk are never touched, and no commit is made.
     Needs the index lock, so it can fail (another git command running); that is reported, not raised,
     because the rewrite has already happened."""
     try:
-        listed = git("-c", "core.fsmonitor=false", "ls-files", "-z").split(b"\0")
-        paths = [p for p in (x.decode("utf-8", "surrogateescape") for x in listed if x) if targets.covers(p)]
+        listed = git("-c", "core.fsmonitor=false", "ls-files", "-s", "-z").split(b"\0")
+        paths = []
+        for rec in (x.decode("utf-8", "surrogateescape") for x in listed if x):
+            meta, _, p = rec.partition("\t")                     # "<mode> <blob> <stage>\t<path>"
+            mode, blob, _ = meta.split(" ")
+            if targets.covers(p) or (mode != "160000" and blob in blobs):
+                paths.append(p)
         if paths:
             data = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths)
             git("-c", "core.fsmonitor=false", "update-index", "--force-remove", "-z", "--stdin", input=data)
