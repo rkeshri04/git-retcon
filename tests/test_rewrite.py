@@ -226,3 +226,271 @@ def test_date_spread_end_to_end(server, repo):
     got = [datetime.datetime.strptime(x, "%Y-%m-%dT%H:%M:%S") for x in out.split()]
     assert all(g.weekday() < 5 and 9 <= g.hour < 18 for g in got)
     assert git(repo, "log", "--reverse", "--format=%ct") == committer_before     # committer dates untouched
+
+
+# ---- purge ----------------------------------------------------------------------------
+from conftest import commit_files, make_purge_repo, purge_spec
+
+SECRET = "config/secrets.env"
+
+
+def purge(server, *paths, **over):
+    return server.api("POST", "/api/purge", purge_spec(*paths, **over))
+
+
+def subjects(repo):
+    return git(repo, "log", "--reverse", "--format=%s").splitlines()
+
+
+def test_purge_removes_the_file_from_every_commit(pserver, prepo):
+    status, r = purge(pserver, SECRET)
+    assert status == 200 and r["changed"] == 4                 # every commit from "add secret" on holds it
+    assert git(prepo, "log", "--format=%H", "--", SECRET) == ""
+    for sha in shas(prepo):
+        assert SECRET not in git(prepo, "ls-tree", "-r", "--name-only", sha).splitlines()
+    assert r["matched"] == [SECRET]
+
+
+def test_purge_keeps_unrelated_hashes_and_blobs(pserver, prepo):
+    before = shas(prepo)
+    app_blob = git(prepo, "rev-parse", "HEAD:src/app.py")
+    purge(pserver, SECRET)
+    after = shas(prepo)
+    assert after[0] == before[0]                               # "init" never held the file
+    assert after[1] != before[1]
+    assert git(prepo, "rev-parse", "HEAD:src/app.py") == app_blob
+    assert git(prepo, "rev-parse", "HEAD:README.md") == git(prepo, "rev-parse", before[0] + ":README.md")
+
+
+def test_purge_dry_run_equals_real_run_and_writes_nothing(pserver, prepo):
+    before = shas(prepo)
+    tree_before = git(prepo, "count-objects", "-v")
+    status, dry = purge(pserver, SECRET, dry=True)
+    assert status == 200 and shas(prepo) == before and git(prepo, "for-each-ref", "refs/git-retcon") == ""
+    assert git(prepo, "count-objects", "-v") == tree_before    # a preview leaves no objects behind
+    status, real = purge(pserver, SECRET)
+    for k in ("changed", "total", "rewritten", "items", "matched", "matched_total", "other_refs"):
+        assert dry[k] == real[k]
+    assert "backup" in real and "backup" not in dry
+
+
+def test_purge_backup_restores_history(pserver, prepo):
+    original = shas(prepo)
+    status, r = purge(pserver, SECRET)
+    assert shas(prepo) != original
+    git(prepo, "reset", "-q", "--hard", r["backup"])
+    assert shas(prepo) == original
+
+
+def test_purge_directory_glob_and_nested_paths(pserver, prepo):
+    status, r = purge(pserver, "build/", "*.env", "src/app.py")
+    assert status == 200
+    names = git(prepo, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    assert names == ["README.md"]                              # emptied src/, build/, config/ are gone too
+    assert git(prepo, "ls-tree", "HEAD").count("\n") == 0
+    assert set(r["matched"]) == {"build/", SECRET, "src/app.py"}
+
+
+def test_purge_exact_path_does_not_match_same_name_elsewhere(tmp_path):
+    from conftest import Server
+    r = make_purge_repo(tmp_path / "r")
+    commit_files(r, {"other/secrets.env": "x\n", "secrets.env": "y\n"}, "lookalikes")
+    s = Server(r)
+    try:
+        assert purge(s, SECRET)[0] == 200
+        names = git(r, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        assert "other/secrets.env" in names and "secrets.env" in names and SECRET not in names
+        assert purge(s, "secrets.env")[0] == 200               # exact = at the root only
+        names = git(r, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        assert "other/secrets.env" in names and "secrets.env" not in names
+        assert purge(s, "*.env")[0] == 200                     # a pattern matches anywhere
+        assert "other/secrets.env" not in git(r, "ls-tree", "-r", "--name-only", "HEAD")
+    finally:
+        s.stop()
+
+
+def test_purge_directory_slash_only_matches_directories(tmp_path):
+    from conftest import Server
+    r = make_purge_repo(tmp_path / "r")
+    commit_files(r, {"docs": "a file named docs\n"}, "file named like a dir")
+    s = Server(r)
+    try:
+        assert purge(s, "docs/")[0] == 400                     # no such directory: nothing to do
+        assert purge(s, "docs")[0] == 200
+    finally:
+        s.stop()
+
+
+def test_purge_keep_leaves_emptied_commits_in_place(pserver, prepo):
+    before = subjects(prepo)
+    status, r = purge(pserver, SECRET, empty="keep")
+    assert status == 200 and subjects(prepo) == before and "dropped" not in r
+    assert git(prepo, "rev-parse", shas(prepo)[1] + "^{tree}") == git(prepo, "rev-parse", shas(prepo)[0] + "^{tree}")
+
+
+def test_purge_drop_removes_only_commits_the_purge_emptied(pserver, prepo):
+    status, dry = purge(pserver, SECRET, empty="drop", dry=True)
+    assert status == 200 and dry["dropped"] == 1 and dry["dropped_items"][0]["subject"] == "add secret"
+    assert subjects(prepo)[1] == "add secret"                  # preview changed nothing
+    status, r = purge(pserver, SECRET, empty="drop")
+    assert r["dropped"] == 1
+    assert subjects(prepo) == ["init", "add app", "empty on purpose", "touch both"]   # empty-on-purpose survives
+    assert git(prepo, "rev-parse", "HEAD~2^") == git(prepo, "rev-parse", "HEAD~3")    # re-attached to the grandparent
+    git(prepo, "fsck", "--no-dangling", "--strict")
+
+
+def test_purge_drop_keeps_the_root_commit_even_if_empty(tmp_path):
+    from conftest import Server
+    r = tmp_path / "r"
+    r.mkdir()
+    git(r, "init", "-q")
+    git(r, "symbolic-ref", "HEAD", "refs/heads/main")
+    commit_files(r, {SECRET: "k\n"}, "root holds only the secret")
+    commit_files(r, {"a.txt": "a\n"}, "real work")
+    s = Server(r)
+    try:
+        status, res = purge(s, SECRET, empty="drop")
+        assert status == 200 and res["dropped"] == 0
+        assert subjects(r) == ["root holds only the secret", "real work"]
+        assert git(r, "ls-tree", "-r", "--name-only", shas(r)[0]) == ""
+    finally:
+        s.stop()
+
+
+def test_purge_drop_never_drops_merges_and_keeps_parents_distinct(tmp_path):
+    from conftest import Server
+    r = make_purge_repo(tmp_path / "r")
+    git(r, "checkout", "-q", "-b", "side", "HEAD~3")           # branch off "add secret"
+    commit_files(r, {"side.txt": "s\n"}, "side work")
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    s = Server(r)
+    try:
+        status, res = purge(s, SECRET, empty="drop")
+        assert status == 200
+        assert "merge side" in subjects(r)
+        parents = git(r, "log", "-1", "--format=%P").split()
+        assert len(parents) == 2 and len(set(parents)) == 2
+        git(r, "fsck", "--no-dangling", "--strict")
+        assert SECRET not in git(r, "ls-tree", "-r", "--name-only", "HEAD")
+    finally:
+        s.stop()
+
+
+def test_purge_drop_does_not_leave_a_merge_with_a_repeated_parent(tmp_path):
+    """A --no-ff merge whose side branch held only the secret: dropping that commit would make
+    both parents the same commit. The merge must end up with one parent, not two copies."""
+    from conftest import Server
+    r = tmp_path / "r"
+    r.mkdir()
+    git(r, "init", "-q")
+    git(r, "symbolic-ref", "HEAD", "refs/heads/main")
+    commit_files(r, {"a.txt": "a\n"}, "base")
+    git(r, "checkout", "-q", "-b", "side")
+    commit_files(r, {SECRET: "k\n"}, "side secret")
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    s = Server(r)
+    try:
+        status, res = purge(s, SECRET, empty="drop")
+        assert status == 200 and res["dropped"] == 1
+        parents = git(r, "log", "-1", "--format=%P").split()
+        assert len(parents) == len(set(parents)) == 1
+        git(r, "fsck", "--no-dangling", "--strict")
+    finally:
+        s.stop()
+
+
+def test_purge_preserves_merges(tmp_path):
+    from conftest import Server
+    r = make_purge_repo(tmp_path / "r")
+    git(r, "checkout", "-q", "-b", "side", "HEAD~1")
+    commit_files(r, {"side.txt": "s\n"}, "side work")
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    before = [len(p.split()) for p in git(r, "log", "--format=%P").splitlines()]
+    s = Server(r)
+    try:
+        assert purge(s, SECRET)[0] == 200
+        assert [len(p.split()) for p in git(r, "log", "--format=%P").splitlines()] == before
+    finally:
+        s.stop()
+
+
+def test_purge_drops_signatures_on_rewritten_commits(pserver, prepo):
+    head = git(prepo, "rev-parse", "HEAD")
+    header, _, body = git(prepo, "cat-file", "commit", head).partition("\n\n")
+    signed = header + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n" + body + "\n"
+    git(prepo, "update-ref", "HEAD", git(prepo, "hash-object", "-t", "commit", "-w", "--stdin", input=signed.encode()))
+    assert purge(pserver, SECRET)[0] == 200
+    assert "gpgsig" not in git(prepo, "cat-file", "commit", "HEAD")
+
+
+def test_purge_with_dirty_tree_keeps_uncommitted_work(pserver, prepo):
+    (prepo / "README.md").write_text("UNCOMMITTED\n")
+    assert purge(pserver, SECRET)[0] == 200
+    assert (prepo / "README.md").read_text() == "UNCOMMITTED\n"
+    assert (prepo / SECRET).exists()                           # the file stays on disk
+    assert not (prepo / ".git" / "index.lock").exists()
+
+
+@pytest.mark.parametrize("marker", ["MERGE_HEAD", "REVERT_HEAD"])
+def test_purge_blocked_while_git_operation_in_progress(pserver, prepo, marker):
+    (prepo / ".git" / marker).write_text(git(prepo, "rev-parse", "HEAD") + "\n")
+    before = shas(prepo)
+    status, r = purge(pserver, SECRET)
+    assert status == 400 and "in progress" in r["error"] and shas(prepo) == before
+
+
+def test_purge_with_no_match_is_an_error_and_changes_nothing(pserver, prepo):
+    before = shas(prepo)
+    status, r = purge(pserver, "nothing/here.txt")
+    assert status == 400 and "Nothing to do" in r["error"]
+    assert shas(prepo) == before and git(prepo, "for-each-ref", "refs/git-retcon") == ""
+
+
+def test_purge_that_empties_the_tip_is_refused(pserver, prepo):
+    before = shas(prepo)
+    status, r = purge(pserver, "*")
+    assert status == 400 and "every file" in r["error"] and shas(prepo) == before
+
+
+def test_purge_reports_other_branches_and_tags_that_still_hold_the_file(pserver, prepo):
+    git(prepo, "branch", "feature", "HEAD~1")
+    git(prepo, "tag", "v1", "HEAD~3")
+    git(prepo, "branch", "clean", "HEAD~4")                    # forked before the secret existed
+    status, r = purge(pserver, SECRET)
+    assert status == 200
+    assert sorted(r["other_refs"]) == ["refs/heads/feature", "refs/tags/v1"]
+    assert git(prepo, "rev-parse", "feature") == git(prepo, "rev-parse", r["backup"] + "~1")   # not rewritten
+    assert not [x for x in r["other_refs"] if "git-retcon" in x or x == "refs/heads/main"]
+
+
+def test_purge_other_refs_check_handles_patterns_and_folders(pserver, prepo):
+    git(prepo, "branch", "feature", "HEAD")
+    assert sorted(purge(pserver, "build/", dry=True)[1]["other_refs"]) == ["refs/heads/feature"]
+    assert sorted(purge(pserver, "*.bin", dry=True)[1]["other_refs"]) == ["refs/heads/feature"]
+
+
+def test_purge_preserves_non_utf8_paths_and_other_entries(tmp_path):
+    from conftest import Server
+    r = make_purge_repo(tmp_path / "r")
+    blob = git(r, "hash-object", "-w", "--stdin", input=b"x")
+    bad = b"100644 blob " + blob.encode() + b"\tcaf\xe9.txt\0"
+    import subprocess
+    top = subprocess.run(["git", "-C", str(r), "ls-tree", "-z", "HEAD"], capture_output=True).stdout
+    tree = subprocess.run(["git", "-C", str(r), "mktree", "-z"], input=top + bad, capture_output=True, check=True).stdout.decode().strip()
+    commit = git(r, "commit-tree", tree, "-p", "HEAD", "-m", "latin-1 name", )
+    git(r, "update-ref", "HEAD", commit)
+    s = Server(r)
+    try:
+        assert purge(s, SECRET)[0] == 200
+        out = subprocess.run(["git", "-C", str(r), "ls-tree", "-z", "--name-only", "HEAD"], capture_output=True).stdout
+        assert b"caf\xe9.txt" in out.split(b"\0")
+    finally:
+        s.stop()
+
+
+def test_purge_leaves_other_edits_working(server, repo):
+    status, r = server.api("POST", "/api/batch", batch_spec(author={"name": "Fixed", "email": "f@x.com"}, dry=True))
+    assert status == 200 and r["changed"] == 5 and "dropped" not in r

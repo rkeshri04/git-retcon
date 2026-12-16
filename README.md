@@ -62,6 +62,20 @@ Always press **Preview** first. It tells you how many commits will change and sh
 
 ![Batch edit with a preview](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/batch-dark.png)
 
+### Remove files from the whole history
+
+Committed a secret, a build folder or a big binary by mistake? Click **Purge files**, list what to remove (one per line) and press **Preview**:
+
+- `config/secrets.env` removes that file (or a folder at that exact path) from every commit.
+- `build/` removes a folder (note the trailing slash).
+- `*.pem` removes every file with that kind of name, wherever it is.
+
+Commits that only added those files end up empty. Choose to **keep** them or **drop** them (commits that were already empty, merges and the first commit are never dropped). The preview lists every commit that changes, the commits that would be dropped, and any other branches or tags that still contain the files. **Apply** only turns on after a preview.
+
+![Purging files with a preview](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/purge-dark.png)
+
+What a purge does not do: other branches and tags are not rewritten, the backup (see below) still holds the old files, renamed files are not followed, and your working copy is left alone. Anyone who already cloned the repo keeps the old history, and a leaked secret must be rotated, not just removed.
+
 ## After you save
 
 Editing a commit gives it, and every commit after it, a new hash. That is how git works, and it has one consequence:
@@ -83,10 +97,10 @@ If you only edited commits that were never pushed, a normal `git push` works.
 ## Safety
 
 - Before every change, the old tip of your branch is saved as `refs/git-retcon/backup-<time>`. To undo, run `git reset --hard refs/git-retcon/backup-<time>`. List them with `git for-each-ref refs/git-retcon`.
-- File contents are never touched. Only the commit's message, people and dates change.
+- Editing never touches file contents: only the commit's message, people and dates change. **Purge files** is the one feature that changes what commits contain, and it removes only the paths you list.
 - Merge commits and branching history are kept.
 - GPG signatures on rewritten commits are dropped, because they would no longer be valid.
-- Only the branch you have checked out is rewritten. Other branches and tags that point at old commits are not moved.
+- Only the branch you have checked out is rewritten. Other branches and tags that point at old commits are not moved. Purge tells you which of them still hold the files.
 - Rewriting shared history affects everyone who has it. Tell your team first.
 
 ## Good to know

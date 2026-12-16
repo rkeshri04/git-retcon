@@ -118,11 +118,11 @@ def test_commit_message_never_reaches_a_command_line():
 
 
 # ---- 5. XSS: static guard for the page ------------------------------------------
-RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy)\b|\bsubj\b")
+RISKY = re.compile(r"\b\w+\.(name|email|message|subject|sha|date|tz|push_cmd|branch|root|busy|backup|matched)\b|\bsubj\b")
 
 
 def _strip_esc(expr):
-    pat = re.compile(r"esc\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+    pat = re.compile(r"(?:esc|escList)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
     while pat.search(expr):
         expr = pat.sub("", expr)
     return expr
@@ -175,3 +175,78 @@ def test_oversize_post_is_rejected(server):
 def test_token_only_appears_on_the_page_itself(server):
     assert server.token not in server.request("GET", "/style.css")[2].decode()
     assert server.token in server.request("GET", "/")[2].decode()
+
+
+# ---- 7. purge: paths from the browser are never git arguments ----------------------------
+from conftest import purge_spec
+
+
+def _purge(server, *paths, **over):
+    return server.api("POST", "/api/purge", purge_spec(*paths, **over))
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/../b", "..", "a/./b", ".", "/", "/etc/passwd", "a//b", "a\\b", "a\0b",
+                                 "*/x", "src/*.py", "dir*/", "a" * 5000])
+def test_purge_rejects_unsafe_paths(pserver, prepo, bad):
+    """Rejected by the validator itself. A path that merely matched nothing would also be a 400,
+    so check the reason: it must not be 'Nothing to do'."""
+    before = git(prepo, "rev-parse", "HEAD")
+    status, r = _purge(pserver, bad, dry=True)
+    assert status == 400 and "Nothing to do" not in r["error"]
+    assert git(prepo, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("bad", [[], ["", "  "], "config/secrets.env", None, [1], [["a"]]])
+def test_purge_rejects_malformed_lists(pserver, bad):
+    assert pserver.api("POST", "/api/purge", {"paths": bad, "dry": True})[0] == 400
+
+
+def test_purge_rejects_oversize_lists_and_long_paths(pserver):
+    too_many = ["config/secrets.env"] + ["f%d" % i for i in range(100)]          # 101 paths, the first one real
+    status, r = _purge(pserver, *too_many, dry=True)
+    assert status == 400 and "Too many" in r["error"]
+    assert _purge(pserver, *too_many[:100], dry=True)[0] == 200                  # exactly 100 is fine
+
+
+def test_purge_bad_empty_option_is_rejected(pserver):
+    assert _purge(pserver, "config/secrets.env", empty="--all", dry=True)[0] == 400
+
+
+@pytest.mark.parametrize("magic", [":(glob)**", ":(top)config", ":(exclude)README.md", ":/", ":(attr:x)", "--all", "-rf"])
+def test_purge_path_text_is_never_interpreted_by_git(pserver, prepo, magic):
+    """A path that looks like git pathspec magic or an option is just a name: it matches nothing."""
+    before = git(prepo, "rev-parse", "HEAD")
+    status, r = _purge(pserver, magic)
+    assert status == 400 and "Nothing to do" in r["error"]
+    assert git(prepo, "rev-parse", "HEAD") == before
+
+
+def test_purge_other_refs_check_does_not_apply_magic_to_patterns(pserver, prepo):
+    """A name pattern that starts with ':(exclude)' must not be read by git as an exclude pathspec."""
+    git(prepo, "branch", "feature")
+    blob = git(prepo, "hash-object", "-w", "--stdin", input=b"x")
+    git(prepo, "update-index", "--add", "--cacheinfo", "100644,%s,:(exclude)k.env" % blob)
+    git(prepo, "commit", "-q", "-m", "odd name")
+    status, r = _purge(pserver, ":(exclude)*.env", dry=True)
+    assert status == 200 and r["matched"] == [":(exclude)k.env"] and r["other_refs"] == []
+
+
+def test_purge_other_refs_check_does_not_apply_pathspec_magic(pserver, prepo):
+    # A real file literally named like pathspec magic. If git read it as magic, ':(top)config' would
+    # match config/ and warn about 'feature'; as plain text it matches only this odd file.
+    git(prepo, "branch", "feature")
+    blob = git(prepo, "hash-object", "-w", "--stdin", input=b"x")
+    git(prepo, "update-index", "--add", "--cacheinfo", "100644,%s,:(top)config" % blob)
+    git(prepo, "commit", "-q", "-m", "odd name")
+    status, r = _purge(pserver, ":(top)config", dry=True)
+    assert status == 200 and r["other_refs"] == []
+    assert r["matched"] == [":(top)config"]
+
+
+def test_purge_is_post_only_and_token_protected(pserver, prepo):
+    before = git(prepo, "for-each-ref") + git(prepo, "rev-parse", "HEAD")
+    assert pserver.request("GET", "/api/purge")[0] == 404
+    assert pserver.request("POST", "/api/purge", purge_spec("config/secrets.env"), token=None)[0] == 403
+    assert pserver.request("POST", "/api/purge", purge_spec("config/secrets.env"), token="wrong")[0] == 403
+    assert pserver.request("POST", "/api/purge", purge_spec("config/secrets.env"), host="evil.com")[0] == 403
+    assert git(prepo, "for-each-ref") + git(prepo, "rev-parse", "HEAD") == before

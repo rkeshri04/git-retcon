@@ -11,7 +11,7 @@ Editing rewrites the chosen commit and every commit after it on the current
 branch. The previous tip is saved as refs/git-retcon/backup-<time> first.
 Python 3.8+, standard library only. The page is index.html + style.css next to this file.
 """
-import argparse, json, os, random, re, secrets, shlex, socketserver, subprocess, sys, threading, time, webbrowser
+import argparse, fnmatch, json, os, random, re, secrets, shlex, socketserver, subprocess, sys, threading, time, webbrowser
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -160,17 +160,29 @@ def drop_sig(lines):
     return out
 
 
-def run_rewrite(selected, transform, dry=False, require=False):
+def tree_of(lines):
+    """The tree id in a commit's header lines."""
+    return next(ln[5:] for ln in lines if ln.startswith("tree "))
+
+
+def run_rewrite(selected, transform, dry=False, require=False, prune=False):
     """Apply transform(header_lines, body) -> (lines, body, notes) to the selected commits
-    (None = every commit) and replay everything after them. Unchanged commits keep their hash."""
+    (None = every commit) and replay everything after them. Unchanged commits keep their hash.
+
+    prune=True (only with selected=None) also drops single-parent commits that the transform
+    left with the same tree as their parent, when they didn't before: children are reattached to
+    the grandparent. Merges and the root commit are never dropped."""
     busy = in_progress()
     if busy:
         raise ValueError(f"A {busy} is in progress in this repo. Finish or abort it first.")
+    if prune and selected is not None:
+        raise ValueError("prune needs every commit to be selected")
     head = gits("rev-parse", "HEAD")
     rows = [l.split() for l in gits("rev-list", "--reverse", "--topo-order", "--parents", head).splitlines()]
     if selected is not None and require and not selected <= {r[0] for r in rows}:
         raise ValueError("That commit isn't on the current branch.")
-    new, changed = {}, []
+    new, changed, dropped = {}, [], []
+    old_tree, new_tree = {}, {}                       # by original sha; only filled when pruning
     for c, *ps in rows:
         np_ = [new[p] for p in ps]
         sel = selected is None or c in selected
@@ -182,23 +194,40 @@ def run_rewrite(selected, transform, dry=False, require=False):
             continue
         raw = git("cat-file", "commit", c).decode("utf-8", "surrogateescape")
         header, _, body = raw.partition("\n\n")
-        lines, notes = header.split("\n"), []
+        lines, notes, item = header.split("\n"), [], None
+        if prune:
+            old_tree[c] = tree_of(lines)
         if sel:
             lines, body, notes = transform(lines, body, c)
             if notes:
-                changed.append({"sha": c, "subject": body.split("\n", 1)[0], "notes": notes})
+                item = {"sha": c, "subject": body.split("\n", 1)[0], "notes": notes}
+                changed.append(item)
+        if prune:
+            new_tree[c] = tree_of(lines)
+            if len(ps) == 1 and new_tree[c] == new_tree[ps[0]] and old_tree[c] != old_tree[ps[0]]:
+                if item is None:
+                    item = {"sha": c, "subject": body.split("\n", 1)[0], "notes": []}
+                    changed.append(item)
+                item["notes"].append("dropped, now empty")
+                dropped.append(item)
+                new[c] = new[ps[0]]
+                continue
         if not notes and np_ == ps:
             new[c] = c
             continue
         if dry:
             new[c] = "~" + c
             continue
-        lines, k = drop_sig(lines), 0
-        for n, ln in enumerate(lines):
+        out, k, seen = [], 0, set()
+        for ln in drop_sig(lines):
             if ln.startswith("parent "):
-                lines[n] = "parent " + np_[k]
-                k += 1
-        data = ("\n".join(lines) + "\n\n" + body).encode("utf-8", "surrogateescape")
+                parent, k = np_[k], k + 1
+                if parent in seen:                  # two parents collapsed into one after a drop
+                    continue
+                seen.add(parent)
+                ln = "parent " + parent
+            out.append(ln)
+        data = ("\n".join(out) + "\n\n" + body).encode("utf-8", "surrogateescape")
         new[c] = gits("hash-object", "-t", "commit", "-w", "--stdin", input=data)
 
     up, cmd = upstream_info()
@@ -206,6 +235,9 @@ def run_rewrite(selected, transform, dry=False, require=False):
     res = {"changed": len(changed), "total": len(rows), "items": changed[:60],
            "rewritten": sum(1 for c in new if new[c] != c),
            "pushed": any(c["sha"] in on_remote for c in changed), "push_cmd": cmd}
+    if prune:
+        res["dropped"] = len(dropped)
+        res["dropped_items"] = dropped[:60]
     if not dry and changed:
         backup = make_backup(head)
         git("update-ref", "-m", "git-retcon: edit commits", "HEAD", new[head], head)
@@ -386,6 +418,144 @@ def batch(spec, dry):
     return run_rewrite(selected, transform, dry=dry)[0]
 
 
+MAX_PURGE_PATHS = 100
+
+
+class PurgeTargets:
+    """What to remove, parsed from the user's list. One path per entry:
+      config/secrets.env   an exact path (a file, or a whole directory)
+      build/               a directory (trailing slash)
+      *.pem                a file name pattern, matched against names anywhere in the tree
+    Matching happens here, on `git ls-tree` output. Nothing from the user is a git pathspec."""
+
+    def __init__(self, raw):
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            raise ValueError("Paths must be a list of text lines")
+        items = [x.strip() for x in raw if x.strip()]
+        if not items:
+            raise ValueError("Enter at least one path to remove")
+        if len(items) > MAX_PURGE_PATHS:
+            raise ValueError(f"Too many paths ({len(items)}). The limit is {MAX_PURGE_PATHS} per purge.")
+        self.items, self.files, self.dirs, self.globs, self.prefixes = items, set(), set(), [], set()
+        for it in items:
+            self._add(it)
+
+    def _add(self, it):
+        if len(it) > 4096 or "\0" in it or "\n" in it or "\\" in it:
+            raise ValueError(f"Not a valid path: {it[:60]!r}. Use forward slashes and no control characters.")
+        if it.startswith("/"):
+            raise ValueError(f"{it}: paths are relative to the repo root, without a leading slash")
+        is_dir = it.endswith("/")
+        parts = it.rstrip("/").split("/")
+        if not it.rstrip("/") or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"{it}: not a valid path (no '.', '..' or empty parts)")
+        if any(ch in it for ch in "*?["):
+            if len(parts) > 1 or is_dir:
+                raise ValueError(f"{it}: patterns match file names only, so they can't contain '/'. "
+                                 "Use a plain path or a folder for anything else.")
+            self.globs.append(it)
+            return
+        (self.dirs if is_dir else self.files).add("/".join(parts))
+        for i in range(1, len(parts)):
+            self.prefixes.add("/".join(parts[:i]))
+
+    def matches(self, path, name, kind):
+        """kind is the ls-tree object type: blob, tree, or commit (a submodule)."""
+        if path in self.files or (path in self.dirs and kind != "blob"):
+            return True
+        return kind != "tree" and any(fnmatch.fnmatchcase(name, g) for g in self.globs)
+
+    def descend(self, path):
+        return bool(self.globs) or path in self.prefixes
+
+    def pathspecs(self):
+        """Pathspecs for `git rev-list`, with magic spelled out so the text is never interpreted."""
+        return [":(literal)" + x for x in sorted(self.files | self.dirs)] + [":(glob)**/" + g for g in self.globs]
+
+
+class Purger:
+    """Rewrites trees so they no longer hold the targets. Plumbing only: `ls-tree` to read,
+    `hash-object -t tree` to build (written only when not dry, so a preview leaves no objects).
+    Each distinct (tree, location) is processed once, however many commits share it."""
+
+    def __init__(self, targets, dry):
+        self.t, self.dry, self.memo, self.found = targets, dry, {}, set()
+
+    def entries(self, sha):
+        out = git("ls-tree", "-z", sha).split(b"\0")
+        for rec in out:
+            if rec:
+                meta, _, name = rec.partition(b"\t")
+                mode, kind, osha = meta.decode().split(" ")
+                yield mode, kind, osha, name.decode("utf-8", "surrogateescape")
+
+    def build(self, kept):
+        data = b"".join(m.lstrip("0").encode() + b" " + n.encode("utf-8", "surrogateescape") + b"\0" + bytes.fromhex(h)
+                        for m, n, h in kept)
+        args = ["hash-object", "--literally", "-t", "tree", "--stdin"] + ([] if self.dry else ["-w"])
+        return gits(*args, input=data)
+
+    def strip(self, sha, base=""):
+        """(new tree id, number of entries removed). The id is None if nothing is left."""
+        key = (sha, base)
+        if key not in self.memo:
+            kept, removed = [], 0
+            for mode, kind, osha, name in self.entries(sha):
+                path = base + name
+                if self.t.matches(path, name, kind):
+                    removed += 1
+                    self.found.add(path + "/" if kind == "tree" else path)
+                    continue
+                if kind == "tree" and self.t.descend(path):
+                    child, n = self.strip(osha, path + "/")
+                    removed += n
+                    if n and child is None:
+                        continue                    # the directory is empty now: leave it out
+                    osha = child or osha
+                kept.append((mode, name, osha))
+            if not removed:
+                self.memo[key] = (sha, 0)
+            else:
+                self.memo[key] = (self.build(kept) if kept else None, removed)
+        return self.memo[key]
+
+    def root(self, sha):
+        """Like strip() for a commit's top-level tree: an emptied tree is the empty tree."""
+        new, n = self.strip(sha)
+        return (new if new else self.build([])), n
+
+
+def other_refs_with(targets, exclude):
+    """Local branches and tags other than `exclude` whose history ever held a target."""
+    refs = [r for r in gits("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags").splitlines() if r != exclude]
+    return [r for r in refs if gits("rev-list", "-n1", r, "--", *targets.pathspecs())]
+
+
+def purge(spec, dry):
+    targets = PurgeTargets(spec.get("paths"))
+    empty = spec.get("empty", "keep")
+    if empty not in ("keep", "drop"):
+        raise ValueError("Empty commits: choose keep or drop")
+    purger = Purger(targets, dry)
+    if purger.strip(gits("rev-parse", "HEAD^{tree}"))[0] is None:
+        raise ValueError("That would remove every file from the latest commit. Narrow the list.")
+
+    def transform(lines, body, _sha=None):
+        old = tree_of(lines)
+        new, n = purger.root(old)
+        if new == old:
+            return lines, body, []
+        return [("tree " + new) if ln.startswith("tree ") else ln for ln in lines], body, [f"removed {n} path" + ("s" if n != 1 else "")]
+
+    res, _ = run_rewrite(None, transform, dry=dry, prune=empty == "drop")
+    if not res["changed"]:
+        raise ValueError("Nothing to do: none of those paths exist in this branch's history.")
+    found = sorted(purger.found)
+    res.update(matched=found[:50], matched_total=len(found),
+               other_refs=other_refs_with(targets, gits("symbolic-ref", "-q", "HEAD", check=False))[:50])
+    return res
+
+
 def people():
     c = Counter()
     for fmt in ("%an%x1f%ae", "%cn%x1f%ce"):
@@ -475,11 +645,13 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 <= n <= 1_000_000:
                 return self.json(413, {"error": "request too large"})
             body = json.loads(self.rfile.read(n) or b"{}")
-            if self.path not in ("/api/edit", "/api/batch"):
+            if self.path not in ("/api/edit", "/api/batch", "/api/purge"):
                 return self.json(404, {"error": "not found"})
             with LOCK:
                 if self.path == "/api/batch":
                     return self.json(200, batch(body, bool(body.get("dry"))))
+                if self.path == "/api/purge":
+                    return self.json(200, purge(body, bool(body.get("dry"))))
                 return self.json(200, rewrite(body["sha"], body))
         except Exception as e:
             self.json(400, {"error": str(e)})

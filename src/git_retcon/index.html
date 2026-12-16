@@ -10,7 +10,7 @@
     <header>
       <div><h1 id="repo">&nbsp;</h1>
         <div class="sub"><span class="branch" id="branch"></span><span id="root"></span></div></div>
-      <div class="hr"><div class="count" id="count"></div><button class="btn" id="batchBtn">Batch edit</button></div>
+      <div class="hr"><div class="count" id="count"></div><button class="btn" id="purgeBtn">Purge files</button><button class="btn" id="batchBtn">Batch edit</button></div>
     </header>
     <div id="notice"></div>
     <ol id="list"></ol>
@@ -26,7 +26,7 @@ const api=async(path,body)=>{
   const r=await fetch(path,{method:body?"POST":"GET",headers:{"X-Token":TOKEN,...(body?{"Content-Type":"application/json"}:{})},body:body?JSON.stringify(body):undefined});
   const j=await r.json(); if(!r.ok) throw new Error(j.error||"Request failed"); return j;
 };
-let commits=[], info=null, selected=null, hasMore=true, batchMode=false, picked=new Set(), peopleList=null;
+let commits=[], info=null, selected=null, hasMore=true, batchMode=false, purgeMode=false, picked=new Set(), peopleList=null;
 
 const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const instant=w=>Date.parse(w.date+w.tz.slice(0,3)+":"+w.tz.slice(3));
@@ -72,7 +72,7 @@ function whoFields(k,w){
     <div><label>Offset</label><input data-k="${k}.tz" value="${esc(w.tz)}" maxlength="6" spellcheck="false"></div></div>`;
 }
 function openPane(sha){
-  batchMode=false; picked.clear(); selected=sha; const c=commits.find(x=>x.sha===sha); if(!c)return;
+  batchMode=false; purgeMode=false; picked.clear(); selected=sha; const c=commits.find(x=>x.sha===sha); if(!c)return;
   $("#app").classList.add("open"); render();
   const me=info.identity;
   $("#pane").innerHTML=`
@@ -106,10 +106,10 @@ $("#notice").addEventListener("click",async e=>{
     b.textContent="Copied"; setTimeout(()=>b.textContent="Copy",1800);
   }
 });
-function closePane(){selected=null;batchMode=false;picked.clear();$("#app").classList.remove("open");render()}
+function closePane(){selected=null;batchMode=false;purgeMode=false;picked.clear();$("#app").classList.remove("open");render()}
 $("#batchBtn").onclick=async()=>{
   if(batchMode)return closePane();
-  batchMode=true; selected=null; $("#app").classList.add("open"); render();
+  batchMode=true; purgeMode=false; selected=null; $("#app").classList.add("open"); render();
   if(!peopleList)try{peopleList=(await api("/api/people")).people}catch{peopleList=[]}
   const me=info.identity;
   const who=k=>`<div class="two"><div class="field"><label>Name</label><input data-b="${k}.name" placeholder="Leave unchanged"></div>
@@ -153,7 +153,7 @@ function updScope(){
   const l=$("#lblSel"); if(!l)return;
   l.textContent=`Picked commits (${picked.size})`; resetPrev();
 }
-function resetPrev(){const a=$("#bapply");if(a){a.disabled=true;a.textContent="Apply"}const o=$("#bout");if(o)o.innerHTML=""}
+function resetPrev(){const a=$("#bapply")||$("#papply");if(a){a.disabled=true;a.textContent="Apply"}const o=$("#bout");if(o)o.innerHTML=""}
 const bval=k=>document.querySelector(`[data-b="${k}"]`).value;
 const bchk=k=>document.querySelector(`[data-b="${k}"]`).checked;
 let seed=1;
@@ -171,15 +171,77 @@ const bspec=dry=>({dry,scope:document.querySelector("[name=scope]:checked").valu
   committer:{name:bval("committer.name"),email:bval("committer.email")},remove:bval("remove"),
   dates:$("#dOn").checked?{start:bval("d.start"),end:bval("d.end"),from:bval("d.from"),to:bval("d.to"),tz:bval("d.tz"),
     gap:Math.round(parseFloat(bval("d.gap")||"0")*parseInt(bval("d.unit"))),weekdays:bchk("d.weekdays"),committer:bchk("d.committer"),seed}:null});
+$("#purgeBtn").onclick=()=>{
+  if(purgeMode)return closePane();
+  purgeMode=true; batchMode=false; selected=null; picked.clear(); $("#app").classList.add("open"); render();
+  $("#pane").innerHTML=`
+    <h2>Purge files <button class="x" id="close" title="Close">✕</button></h2>
+    <div class="hint" style="margin:-4px 0 18px">Remove files from every commit on <b>${esc(info.branch)}</b>, as if they had never been added.</div>
+    <div class="field"><label>Paths to remove</label>
+      <textarea data-p="paths" style="min-height:110px" spellcheck="false" placeholder="One per line"></textarea>
+      <div class="hint"><code>config/secrets.env</code> a file or folder at that exact path<br><code>build/</code> a folder (trailing slash)<br><code>*.pem</code> any file with that name, anywhere</div></div>
+    <fieldset><legend>Commits left empty</legend><div class="fs-body">
+      <label class="radio"><input type="radio" name="empty" value="keep" checked> <span>Keep them</span></label>
+      <label class="radio"><input type="radio" name="empty" value="drop"> <span>Drop them</span></label>
+      <div class="hint">A commit that only added the purged files ends up empty. Dropping removes those commits; commits that were already empty, merges and the first commit are never dropped.</div></div></fieldset>
+    <p class="note">Other branches and tags are not rewritten, and the backup ref keeps the old history, so the files still exist in your repo until you remove the backup. Renamed files are not followed. Your working copy is not touched.</p>
+    <div id="bout"></div>
+    <div class="actions"><button class="btn" id="pprev">Preview</button><button class="btn primary" id="papply" disabled>Apply</button></div>
+    <div class="err" id="err"></div>`;
+  $("aside").scrollTop=0;
+};
+const purgeSpec=dry=>({dry,paths:document.querySelector('[data-p="paths"]').value.split("\n").map(x=>x.trim()).filter(Boolean),
+  empty:document.querySelector("[name=empty]:checked").value});
+const shortRef=x=>x.replace(/^refs\/(heads|tags)\//,"");
+const escList=a=>a.map(x=>esc(x)).join(", ");
+const plural=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+function purgePreview(r){
+  const refs=r.other_refs||[], more=r.matched_total-r.matched.length;
+  return `<div class="prev"><div class="top">${plural(r.changed,"commit")} will change${r.dropped?` · ${plural(r.dropped,"commit")} dropped`:""}</div>
+    <div class="it"><span>Removes</span><em>${escList(r.matched)}${more>0?` …and ${more} more`:""}</em></div>
+    ${r.items.map(i=>`<div class="it"><span>${esc(i.subject)}</span><em>${esc(i.notes.join(", "))}</em></div>`).join("")}
+    ${r.changed>r.items.length?`<div class="it"><em>…and ${r.changed-r.items.length} more</em></div>`:""}</div>
+    ${r.pushed?`<div class="notice warn"><p>Some of these commits are already pushed. You will need to force-push afterwards.</p></div>`:""}
+    ${refs.length?`<div class="notice warn"><p>Still holds these files after the purge, because only this branch is rewritten: <b>${escList(refs.map(shortRef))}</b></p></div>`:""}`;
+}
+function showPurgeNotice(r){
+  const refs=r.other_refs||[];
+  $("#notice").innerHTML=`<div class="notice warn"><button class="x" data-dismiss>✕</button><h3>Purged ${plural(r.matched_total,"path")} from ${plural(r.changed,"commit")}${r.dropped?`, dropped ${r.dropped}`:""}</h3>
+    <p>To undo: <span style="font-family:var(--mono)">git reset --hard ${esc(r.backup)}</span>. The backup still holds the old files.</p>
+    ${r.pushed?`<p style="margin-top:8px">GitHub still has the old commits. Force-push, and rotate anything secret that was in them:</p>
+     <div class="cmd"><code>${esc(r.push_cmd)}</code><button class="btn" data-copy-cmd="${esc(r.push_cmd)}">Copy</button></div>`:""}
+    ${refs.length?`<p style="margin-top:8px">Not rewritten, still contain the files: ${escList(refs.map(shortRef))}</p>`:""}</div>`;
+}
 const field=k=>document.querySelector(`[data-k="${k}"]`);
-$("#pane").addEventListener("input",()=>{if(batchMode)resetPrev()});
+$("#pane").addEventListener("input",()=>{if(batchMode||purgeMode)resetPrev()});
 $("#pane").addEventListener("change",e=>{
+  if(purgeMode)return resetPrev();
   if(!batchMode)return;
   if(e.target.id==="dOn")$("#dBody").hidden=!e.target.checked;
   resetPrev();
 });
 $("#pane").addEventListener("click",async e=>{
   const t=e.target.closest("button"); if(!t)return;
+  if(purgeMode){
+    if(t.id==="close")return closePane();
+    if(t.id==="pprev"||t.id==="papply"){
+      const dry=t.id==="pprev"; $("#err").textContent=""; t.disabled=true;
+      try{
+        const r=await api("/api/purge",purgeSpec(dry));
+        if(dry){
+          $("#bout").innerHTML=purgePreview(r);
+          const a=$("#papply"); a.disabled=false; a.textContent=`Apply to ${plural(r.changed,"commit")}`;
+        }else{
+          const n=Math.max(commits.length,PAGE);
+          commits=await load(0,n); info=await api("/api/info"); showPurgeNotice(r);
+          toast(`Done · ${plural(r.changed,"commit")} changed`); closePane();
+        }
+      }catch(err){$("#err").textContent=err.message}
+      t.disabled=false; if(dry&&$("#papply")&&$("#papply").textContent==="Apply")$("#papply").disabled=true;
+      return;
+    }
+    return;
+  }
   if(batchMode){
     const set=(k,v)=>document.querySelector(`[data-b="${k}"]`).value=v;
     if(t.id==="close")return closePane();

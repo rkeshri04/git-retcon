@@ -23,7 +23,7 @@ h1{margin:0;font-size:26px;font-weight:650;letter-spacing:-.02em}
 .sub{margin-top:6px;color:var(--mute);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .branch{font:12px var(--mono);padding:2px 8px;border:1px solid var(--line);border-radius:99px;color:var(--ink)}
 .hr{display:flex;align-items:center;gap:14px}
-.hr .btn{padding:8px 14px}
+.hr .btn{padding:8px 14px;white-space:nowrap}
 .chk{width:15px;height:15px;margin:2px 0 0 -2px;accent-color:var(--accent);cursor:pointer}
 .row .chk{pointer-events:none}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}

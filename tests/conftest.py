@@ -38,9 +38,41 @@ def make_repo(path, messages=("first", "second", "third", "fourth", "fifth")):
     return path
 
 
+def commit_files(repo, files, message):
+    """Commit {path: text} changes; a value of None deletes the path."""
+    for name, text in files.items():
+        f = repo / name
+        if text is None:
+            git(repo, "rm", "-q", "--", name)
+            continue
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        git(repo, "add", "--", name)
+    git(repo, "commit", "-q", "--allow-empty", "-m", message)
+
+
+def make_purge_repo(path):
+    """init -> secret only -> app -> (empty on purpose) -> edit both. Purging config/secrets.env
+    leaves the 'secret only' commit empty and the 'empty on purpose' commit alone."""
+    path.mkdir()
+    git(path, "init", "-q")
+    git(path, "symbolic-ref", "HEAD", "refs/heads/main")
+    commit_files(path, {"README.md": "hi\n"}, "init")
+    commit_files(path, {"config/secrets.env": "KEY=1\n"}, "add secret")
+    commit_files(path, {"src/app.py": "print(1)\n", "build/out.bin": "bin\n"}, "add app")
+    commit_files(path, {}, "empty on purpose")
+    commit_files(path, {"config/secrets.env": "KEY=2\n", "src/app.py": "print(2)\n"}, "touch both")
+    return path
+
+
 @pytest.fixture
 def repo(tmp_path):
     return make_repo(tmp_path / "repo")
+
+
+@pytest.fixture
+def prepo(tmp_path):
+    return make_purge_repo(tmp_path / "prepo")
 
 
 class Server:
@@ -111,5 +143,18 @@ def edit_body(c, **over):
 def batch_spec(**over):
     s = {"scope": "all", "shas": [], "author": {"name": "", "email": ""}, "committer": {"name": "", "email": ""},
          "match": {"email": ""}, "remove": "", "dry": False}
+    s.update(over)
+    return s
+
+
+@pytest.fixture
+def pserver(prepo):
+    s = Server(prepo)
+    yield s
+    s.stop()
+
+
+def purge_spec(*paths, **over):
+    s = {"paths": list(paths), "empty": "keep", "dry": False}
     s.update(over)
     return s
