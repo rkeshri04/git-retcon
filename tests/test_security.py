@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 
 import pytest
 
@@ -221,6 +222,10 @@ def test_purge_path_text_is_never_interpreted_by_git(pserver, prepo, magic):
     assert git(prepo, "rev-parse", "HEAD") == before
 
 
+no_colon_names = pytest.mark.skipif(sys.platform == "win32", reason="Windows can't have ':' in a file name; git refuses the path")
+
+
+@no_colon_names
 def test_purge_other_refs_check_does_not_apply_magic_to_patterns(pserver, prepo):
     """A name pattern that starts with ':(exclude)' must not be read by git as an exclude pathspec."""
     git(prepo, "branch", "feature")
@@ -231,6 +236,7 @@ def test_purge_other_refs_check_does_not_apply_magic_to_patterns(pserver, prepo)
     assert status == 200 and r["matched"] == [":(exclude)k.env"] and r["other_refs"] == []
 
 
+@no_colon_names
 def test_purge_other_refs_check_does_not_apply_pathspec_magic(pserver, prepo):
     # A real file literally named like pathspec magic. If git read it as magic, ':(top)config' would
     # match config/ and warn about 'feature'; as plain text it matches only this odd file.
@@ -317,6 +323,7 @@ def test_untrack_must_be_a_real_boolean(pserver, prepo, bad):
     assert git(prepo, "rev-parse", "HEAD") == head and git(prepo, "ls-files", "-s") == index
 
 
+@no_colon_names
 def test_untrack_never_reads_paths_from_the_client(pserver, prepo):
     """It removes what the purge matched, found with git ls-files; a pattern or path that merely
     looks like git pathspec magic must not widen it."""

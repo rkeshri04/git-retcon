@@ -533,7 +533,8 @@ def test_files_lists_every_path_that_ever_existed_with_size_and_commit_count(pse
     by = {f["path"]: f for f in r["files"]}
     assert set(by) == {"README.md", SECRET, "src/app.py", "build/out.bin", "big.bin"} and r["total"] == 5
     assert by["big.bin"] == {"path": "big.bin", "commits": 2, "size": 5000}
-    assert by[SECRET]["commits"] == 2 and by[SECRET]["size"] == len("KEY=1\n")
+    sizes = [int(git(prepo, "cat-file", "-s", b)) for b in blobs_of(prepo, SECRET)]   # line endings differ on Windows
+    assert by[SECRET]["commits"] == 2 and by[SECRET]["size"] == max(sizes)
     assert r["files"][0]["path"] == "big.bin"                       # largest first
 
 
