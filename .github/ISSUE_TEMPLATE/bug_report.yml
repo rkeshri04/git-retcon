@@ -1,0 +1,53 @@
+name: Bug report
+description: Something didn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. If you think this is a security problem, please don't post it here. See SECURITY.md.
+        **Never paste private commit messages, names or emails. Use a throwaway repo to reproduce.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. git init in an empty folder, make a few commits
+        2. run git retcon
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: git-retcon version
+      description: Output of `git-retcon --version`
+      placeholder: git-retcon 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: How did you run it?
+      options: [uvx, pipx run, pipx install, uv tool install, pip install, from a source checkout]
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS, Python and git versions
+      placeholder: macOS 15, Python 3.12, git 2.45
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error text or screenshot
+      description: Anything shown in the page or the terminal.
