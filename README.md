@@ -1,6 +1,18 @@
-# git-retcon
+<div align="center">
 
-Fix your git history from a clean web page instead of `rebase -i` one-liners.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/987e815a-e0be-4492-b741-ec38bc30740e">
+  <img src="https://github.com/user-attachments/assets/f12984c5-4183-47f9-a3f0-87b1d85a0505" alt="git-retcon" width="420">
+</picture>
+
+**Fix your git history from a clean web page instead of `rebase -i` one-liners.**
+
+[![PyPI](https://img.shields.io/pypi/v/git-retcon?style=for-the-badge&label=PyPI&color=ff6b35)](https://pypi.org/project/git-retcon/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3b82f6?style=for-the-badge)](LICENSE)
+
+<img width="1280" height="720" alt="git-retcon demo: fix authors, spread dates, preview and apply" src="https://github.com/user-attachments/assets/5f6d52dc-826e-4fad-9fad-36e4209f90b7" />
+
+</div>
 
 Run one command inside any repo. It opens a page in your browser where you can browse your commits and rewrite them, one at a time or the whole branch at once. Most people reach for it for one of three jobs:
 
@@ -9,10 +21,6 @@ Run one command inside any repo. It opens a page in your browser where you can b
 3. **Purge a leaked file.** Committed a secret, a `.env` or a big binary? Remove it from every commit on the branch, or from every branch and tag at once, with a preview first.
 
 > **Signed commits lose their signature.** Rewriting a commit changes its hash, so its GPG or SSH signature would no longer be valid. git-retcon drops the signature on every commit it rewrites (and on annotated tag signatures when it re-creates tags). It can't re-sign for you, and it can't sign as somebody else, so in a repo where several people sign their commits, their rewritten commits will show as unsigned. Commits it doesn't touch keep their signatures. If you need rewritten commits to stay signed, see [How is this different?](#how-is-this-different).
-
-<img width="1280" height="720" alt="git-retcon demo: fix authors, spread dates, preview and apply" src="https://github.com/user-attachments/assets/5f6d52dc-826e-4fad-9fad-36e4209f90b7" />
-
-![All commits, newest first](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/list-dark.png)
 
 ## Quick start
 
@@ -36,6 +44,18 @@ git-retcon --port 8765 --no-open
 
 Press `Ctrl+C` in the terminal to stop it. It only listens on your own computer (`127.0.0.1`).
 
+### Updating
+
+Neither `uvx` nor an installed copy updates itself:
+
+```bash
+uv tool upgrade git-retcon       # installed with uv tool install
+pipx upgrade git-retcon          # installed with pipx
+uvx git-retcon@latest            # uvx can reuse an older cached version; this forces the newest
+```
+
+To hear about new versions, use **Watch → Custom → Releases** on the GitHub repo.
+
 ## How is this different?
 
 | Tool | Interface | What it rewrites | Remove files from history | Signed commits |
@@ -54,6 +74,8 @@ Where git-retcon fits: you want a page you can click through, a preview before a
 ### Browse
 
 Commits are listed newest first, 10 at a time. Press **Show more** to load the next 10.
+
+![All commits, newest first](https://raw.githubusercontent.com/rkeshri04/git-retcon/main/screenshots/list-dark.png)
 
 ### Edit one commit
 

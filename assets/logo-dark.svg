@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="150" viewBox="0 0 640 150" role="img" aria-label="git-retcon">
+  <title>git-retcon</title>
+  <g fill="none" stroke="#ff6b35" stroke-width="16" stroke-linecap="square" stroke-linejoin="miter">
+    <polyline points="26,34 82,72 26,110"/>
+  </g>
+  <rect x="96" y="100" width="50" height="14" fill="#e6edf3"/>
+  <text x="168" y="112" font-family="SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="74" font-weight="800" textLength="450" lengthAdjust="spacingAndGlyphs"><tspan fill="#8b949e">git-</tspan><tspan fill="#ff6b35">retcon</tspan></text>
+</svg>
