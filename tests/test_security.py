@@ -15,7 +15,7 @@ SRC_CLI = os.path.join(os.path.dirname(__file__), "..", "src", "git_retcon", "cl
 # ---- 1. loopback only -------------------------------------------------------
 def test_bind_address_is_loopback_in_source():
     src = open(SRC_CLI, encoding="utf-8").read()
-    assert 'ThreadingHTTPServer(("127.0.0.1"' in src
+    assert 'LocalServer(("127.0.0.1"' in src
     assert "0.0.0.0" not in src and 'ThreadingHTTPServer(("",' not in src
 
 
@@ -167,7 +167,7 @@ def test_security_headers(server, path):
 def test_oversize_post_is_rejected(server):
     try:
         status = server.request("POST", "/api/edit", "x" * 2_000_000)[0]
-    except (BrokenPipeError, ConnectionResetError):
+    except ConnectionError:    # reset / aborted / broken pipe, depending on the OS
         status = 413           # the server closed the connection without reading the body
     assert status == 413
 

@@ -11,7 +11,7 @@ Editing rewrites the chosen commit and every commit after it on the current
 branch. The previous tip is saved as refs/git-retcon/backup-<time> first.
 Python 3.8+, standard library only. The page is index.html + style.css next to this file.
 """
-import argparse, json, os, random, re, secrets, shlex, subprocess, sys, threading, time, webbrowser
+import argparse, json, os, random, re, secrets, shlex, socketserver, subprocess, sys, threading, time, webbrowser
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -485,6 +485,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json(400, {"error": str(e)})
 
 
+class LocalServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     global REPO, PORT
     ap = argparse.ArgumentParser(description="Browse and edit git commits in a local web UI.")
@@ -499,7 +505,7 @@ def main():
         gits("rev-parse", "HEAD")
     except (ValueError, FileNotFoundError):
         sys.exit(f"No git repository with commits found in {os.path.abspath(a.path)}")
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv = LocalServer(("127.0.0.1", a.port), Handler)
     PORT = srv.server_port
     url = f"http://127.0.0.1:{PORT}/"
     print(f"git-retcon  {REPO}\n  {url}   (Ctrl+C to quit)")
